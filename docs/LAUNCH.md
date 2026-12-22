@@ -1,42 +1,33 @@
-# Launch draft: vhs-rs 0.3.2
+# Launch draft
 
-## Short post
+Post only after 0.4.0 is published and the install commands in the README work.
 
-I built vhs-rs to script, test, and record real terminals. It runs VHS-style
-tapes or live TypeScript sessions, produces GIFs and screenshots, and saves
-screen evidence when an assertion fails. Recording and replay work without a
-browser, ttyd, or ffmpeg.
+## Show HN
 
-The demo edits a file in vi, saves it, checks the result, and captures the screen:
+**Title:** Show HN: vhs-rs – run VHS tapes without Chromium, ttyd or ffmpeg
 
-![vhs-rs driving vi](https://raw.githubusercontent.com/cbxss/vhs-rs/main/examples/readme.gif)
+I built vhs-rs because I wanted my terminal demos to double as tests. It runs
+VHS-style tape files on its own terminal renderer, so there is one binary and
+nothing else to install, and `Assert` fails the run with a screenshot when the
+output is wrong.
 
-Three ways to use it:
+The recording is separate from the rendering: you can change the theme or speed
+of a GIF without running the commands again. There is also a GitHub Action, a
+TypeScript SDK, and an MCP server so coding agents can use interactive programs.
 
-- Record a terminal workflow as a GIF or replayable session.
-- Test CLI/TUI behavior with waits, assertions, and failure screenshots.
-- Control a persistent terminal from TypeScript, including coding-agent workflows.
+It doesn't support Windows, and its output isn't pixel-identical to VHS.
 
-Prebuilt binaries support Linux x64 and Apple Silicon; Node users can install
-`@cbxss/vhs-rs` without a Rust toolchain. A shell is required at runtime.
+I'd like to hear about tapes that don't work: https://github.com/cbxss/vhs-rs
 
-Code, examples, and installation: https://github.com/cbxss/vhs-rs
+## r/rust
 
-I'd like feedback from anyone who maintains a terminal app or automates terminal
-workflows. What would make this useful in your own project?
+Same text, plus how it works: `avt` for terminal emulation, `fontdue` for
+glyphs, a damage-tracking renderer that only repaints changed rows, and a GIF
+encoder that keeps exact colors in one shared palette when they fit.
 
-## Release notes
+## After posting
 
-- A practical quickstart and separate paths for recording, testing, and TypeScript control.
-- A verified editor showcase and an intentional assertion-failure screenshot.
-- Clear guidance on echoed input, stale screen contents, and shell exit statuses.
-- Updated package discovery metadata and coordinated version 0.3.2.
-- Automated crates.io publishing with source/toolchain/checksum receipts and safe retries.
-- Fresh installation checks for npm, the GitHub installer, and Cargo on Linux and macOS.
-
-## Sharing checklist
-
-Use the verified release and working GIF. Adapt the draft to the community's
-rules, identify yourself as the author, and ask for specific feedback. Track
-repository traffic and install attempts alongside stars. This file is draft
-copy; generating it does not publish a post.
+- Answer every issue the first week.
+- Offer the Action to CLI projects that already keep `.tape` files, one
+  considered pull request at a time, after checking that their tape looks right.
+- Submit to awesome-rust, awesome-cli-apps and Terminal Trove.
