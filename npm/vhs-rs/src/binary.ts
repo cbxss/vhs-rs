@@ -12,14 +12,13 @@ export function resolveBinary(
   platform = process.platform,
   arch = process.arch,
 ): string {
-  const packages: Record<string, string> = {
-    "linux-x64": "@cbxss/vhs-rs-linux-x64",
-    "darwin-arm64": "@cbxss/vhs-rs-darwin-arm64",
-  };
-  const name = packages[`${platform}-${arch}`];
-  if (!name)
+  const target = `${platform}-${arch}`;
+  const name = `@cbxss/vhs-rs-${target}`;
+  if (
+    !["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"].includes(target)
+  )
     throw new VhsError(
-      `Unsupported platform ${platform}-${arch}; supported: Linux x64 and macOS ARM64`,
+      `Unsupported platform ${target}; supported: Linux and macOS on x64 and ARM64`,
       "unsupported_platform",
     );
   let manifest: string;

@@ -8,6 +8,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
+import { targets } from "./platforms.mjs";
 
 const exec = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -17,10 +18,7 @@ const version = JSON.parse(
 const platform =
   process.env.RELEASE_PLATFORM ??
   `${process.platform === "darwin" ? "darwin" : "linux"}-${process.arch}`;
-const target = {
-  "linux-x64": "x86_64-unknown-linux-musl",
-  "darwin-arm64": "aarch64-apple-darwin",
-}[platform];
+const target = targets[platform];
 if (!target || process.env.RELEASE_TAG !== `v${version}`)
   throw new Error("Invalid published release platform or tag");
 const artifacts = resolve(process.argv[2] ?? "release-artifacts");

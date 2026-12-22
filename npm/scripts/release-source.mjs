@@ -4,10 +4,11 @@ import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 
 const exec = promisify(execFile);
-const verificationJobs = [
-  "verify / verify (ubuntu-latest, linux-x64, x86_64-unknown-linux-musl)",
-  "verify / verify (macos-14, darwin-arm64, aarch64-apple-darwin)",
-];
+const verificationPrefix = "verify / verify (";
+// Built by every release so far. Later releases have more platforms; each of
+// their verification jobs must have passed too, and publish.mjs separately
+// refuses to run without all packages.
+const requiredPlatforms = ["linux-x64", "darwin-arm64"];
 
 export function validateRecovery(run, jobs, workflowId, tagSha, repository) {
   if (
@@ -25,7 +26,14 @@ export function validateRecovery(run, jobs, workflowId, tagSha, repository) {
       "Source must be a completed Release run for the unchanged version tag",
     );
   }
-  for (const name of verificationJobs) {
+  const names = new Set(
+    jobs.map((job) => job.name).filter((n) => n.startsWith(verificationPrefix)),
+  );
+  for (const platform of requiredPlatforms) {
+    if (![...names].some((name) => name.includes(`, ${platform}, `)))
+      throw new Error(`Source release verification did not pass: ${platform}`);
+  }
+  for (const name of names) {
     // Failed-job retries can leave verification in an earlier run attempt.
     const latest = jobs
       .filter((job) => job.name === name)

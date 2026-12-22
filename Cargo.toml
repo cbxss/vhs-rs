@@ -1,6 +1,6 @@
 [package]
 name = "vhs-rs"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 # Floor set by let-chains (1.88); edition 2024 alone would imply 1.85.
 rust-version = "1.88"
@@ -10,7 +10,7 @@ repository = "https://github.com/cbxss/vhs-rs"
 readme = "README.md"
 keywords = ["terminal", "gif", "testing", "vhs", "pty"]
 categories = ["command-line-utilities", "development-tools::testing"]
-exclude = [".github/", "install.sh", "npm/", "node_modules/"]
+exclude = [".github/", "install.sh", "action.yml", "action/", "npm/", "node_modules/", "skills/", "Formula/", "docs/LAUNCH.md", "CONTRIBUTING.md"]
 
 [dependencies]
 ab_glyph_rasterizer = "0.1.10"
@@ -29,6 +29,11 @@ tokio = { version = "1", features = ["rt", "macros", "time", "sync", "net", "io-
 ttf-parser = "0.25"
 unicode-normalization = "0.1.26"
 unicode-width = "0.1.14"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
 
 [lib]
 name = "vhs_rs"

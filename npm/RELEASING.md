@@ -1,7 +1,6 @@
 # npm development and release
 
-The next coordinated version is **0.3.2**. Keep `Cargo.toml`, `Cargo.lock`, the
-SDK manifest and both platform manifests (including optional dependency pins)
+Keep `Cargo.toml`, `Cargo.lock`, the SDK manifest and all four platform manifests (including optional dependency pins)
 at the same version. Commit all runtime changes and test fixtures required by
 the full suite before tagging. The repository may contain unrelated local work;
 review the final commit contents explicitly.
@@ -39,20 +38,23 @@ a fake npm executable. It never contacts npm. The default `npm test` runs both.
 
 ## First publication (one-time account setup)
 
-The three package names are `@cbxss/vhs-rs-linux-x64`,
-`@cbxss/vhs-rs-darwin-arm64`, and `@cbxss/vhs-rs`. The publishing account must
+The package names are `@cbxss/vhs-rs` and `@cbxss/vhs-rs-<platform>` for
+`linux-x64`, `linux-arm64`, `darwin-arm64` and `darwin-x64` (see
+`npm/scripts/platforms.mjs`). `linux-arm64` and `darwin-x64` are new in 0.4.0.
+Trusted publishing only works for a package that already exists, so their first
+publication needs a token that may create packages in the scope. The publishing account must
 have access to the `@cbxss` scope. This checkout does not contain credentials.
 
-1. Run CI on the reviewed commit and require both Linux and macOS verification
+1. Run CI on the reviewed commit and require all four verification
    jobs to pass. Each runs the full Rust suite and installed package tests on
-   Node 22 and 24. Download the `release-linux-x64` and `release-darwin-arm64`
+   Node 22 and 24. Download the four `release-*`
    artifacts into separate directories under `release-artifacts/`.
 2. Inspect the exact packages without publishing:
    `node npm/scripts/publish.mjs release-artifacts`.
-   It requires both binaries, matching versions, and identical SDK tarballs
-   from both builds.
+   It requires every binary, matching versions, and identical SDK tarballs
+   from all builds.
 3. In an authenticated terminal, run `npm login` and `npm whoami`. Publish the
-   two platform tarballs first, then the SDK tarball, using
+   platform tarballs first, then the SDK tarball, using
    `npm publish <tarball> --access public`. Complete npm's authentication/2FA
    steps as prompted. For accounts already configured for unattended publishing,
    `node npm/scripts/publish.mjs release-artifacts --publish` performs the ordered
@@ -67,7 +69,7 @@ have access to the `@cbxss` scope. This checkout does not contain credentials.
    jobs use Node 24, npm 11.16.0 and `id-token: write` for OIDC. No stored npm
    publishing token is needed for that configured workflow. Alternatively, set
    the encrypted `NPM_PUBLISH` repository secret to a token with publishing
-   access to all three packages. The publishing step supplies it through a
+   access to all packages. The publishing step supplies it through a
    temporary npm config and removes that config when the step exits.
 
 The publish script verifies already-published versions by tarball integrity and
@@ -93,7 +95,7 @@ Expired artifacts cannot be recovered this way.
 
 An npm `E404` during publication can mean the OIDC exchange was rejected, even
 when the package exists. Publishing logs include npm's verbose OIDC diagnostics.
-Check the trusted publisher settings for all three packages: `cbxss`, `vhs-rs`,
+Check the trusted publisher settings for all packages: `cbxss`, `vhs-rs`,
 `release.yml`, no environment name, and direct `npm publish` allowed. Newly
 configured publishers expire if their first successful publish does not happen
 within two days; recreate an expired configuration. Without `NPM_PUBLISH`, the
@@ -134,8 +136,18 @@ the installer and Cargo-built binaries. A release is complete only when both
 installation jobs pass. Recover partial publication with its original artifacts;
 do not rebuild and overwrite a version.
 
-For a new release, update Cargo and all npm manifests and exact binary pins,
+For a new release, date its `CHANGELOG.md` entry, update Cargo and all npm manifests and exact binary pins,
 run the full CI matrix, and tag the reviewed merged commit. Test fixtures derive
 current versions from manifests; historical recovery fixtures stay historical.
 The earlier 0.3.1 recovery skipped npm uploads and did not prove fresh OIDC
 publication. Check registry bindings or tokens before tagging.
+
+Try a workflow change with a prerelease first: version `0.4.0-rc.1`, tag
+`v0.4.0-rc.1`. npm publishes it as `next` and GitHub marks it a prerelease, so
+nobody gets it by default.
+
+After a release, update the Homebrew formula and commit it:
+
+```sh
+node npm/scripts/formula.mjs v0.4.0 > Formula/vhs-rs.rb
+```

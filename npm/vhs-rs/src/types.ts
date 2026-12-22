@@ -17,6 +17,8 @@ export interface Artifact {
   path: string;
   kind:
     | "gif"
+    | "video"
+    | "frames"
     | "png"
     | "text"
     | "golden"
@@ -82,7 +84,12 @@ export interface SessionOptions extends ProcessOptions {
   waitTimeoutMs?: number;
   width?: number;
   height?: number;
+  /** Exact terminal size, instead of `width`/`height` in pixels. */
+  columns?: number;
+  rows?: number;
   fontSize?: number;
+  /** Installed font, or a comma-separated list. Default: built-in JetBrains Mono. */
+  fontFamily?: string;
   theme?: string;
 }
 export interface MatchOptions {

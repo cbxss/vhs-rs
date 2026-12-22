@@ -69,7 +69,7 @@ test("packed resolver, supported platforms and versions", async () => {
     reason("unsupported_platform"),
   );
   assert.throws(
-    () => resolveBinary("linux", "arm64"),
+    () => resolveBinary("freebsd", "x64"),
     reason("unsupported_platform"),
   );
   assert.throws(
@@ -116,6 +116,24 @@ test("batch, file paths, cwd, env, check and all structured failure codes", asyn
   assert.equal((await runFile("absent.tape", { cwd })).exit_code, 4);
   const timeout = await run({ tape: "Sleep 30s", cwd, timeoutMs: 200 });
   assert.equal(timeout.failure.reason, "run_timeout");
+});
+
+test("columns and rows set the exact terminal size", async (t) => {
+  const cwd = await scratch(t);
+  const s = await session(t, {
+    cwd,
+    columns: 57,
+    rows: 9,
+    fontFamily: "JetBrains Mono",
+  });
+  await s.type("stty size");
+  await s.press("Enter");
+  await s.waitFor("(?m)^9 57$");
+  await s.close();
+  await assert.rejects(
+    createSession({ cwd, width: 600, columns: 80 }),
+    reason("invalid_request"),
+  );
 });
 
 test("live state, FIFO commands, exact text transport, artifacts and replay", async (t) => {

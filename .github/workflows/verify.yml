@@ -15,17 +15,23 @@ jobs:
           - os: ubuntu-latest
             platform: linux-x64
             target: x86_64-unknown-linux-musl
-          - os: macos-14
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            target: aarch64-unknown-linux-musl
+          - os: macos-15
             platform: darwin-arm64
             target: aarch64-apple-darwin
+          - os: macos-15-intel
+            platform: darwin-x64
+            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      - name: Install musl tools
+      - name: Install musl tools and ffmpeg
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools ffmpeg
       - name: Add release target
         run: rustup target add ${{ matrix.target }}
       - name: Full Rust suite
@@ -54,7 +60,7 @@ jobs:
       - name: Execute public examples and showcase
         run: node npm/scripts/test-examples.mjs target/${{ matrix.target }}/release/vhs-rs
       - name: Package verified Rust crate
-        if: runner.os == 'Linux'
+        if: matrix.platform == 'linux-x64'
         run: node npm/scripts/crate-release.mjs stage npm/artifacts
       - name: Installed package tests (Node 22)
         run: npm run test:package --prefix npm
