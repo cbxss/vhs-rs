@@ -10,7 +10,7 @@ repository = "https://github.com/cbxss/vhs-rs"
 readme = "README.md"
 keywords = ["terminal", "gif", "testing", "vhs", "pty"]
 categories = ["command-line-utilities", "development-tools::testing"]
-exclude = [".github/", "install.sh", "action.yml", "action/", "npm/", "node_modules/", "skills/", "Formula/", "docs/LAUNCH.md", "CONTRIBUTING.md"]
+exclude = [".github/", "install.sh", "action.yml", "action/", "npm/", "node_modules/", "skills/", "Formula/", "CONTRIBUTING.md"]
 
 [dependencies]
 ab_glyph_rasterizer = "0.1.10"
