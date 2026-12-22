@@ -101,8 +101,13 @@ fn draw_glyph(
             {
                 continue;
             }
-            let cov = glyph.bitmap[(row * gw + col) as usize];
+            let i = (row * gw + col) as usize;
+            let cov = glyph.bitmap[i];
             if cov > 0 {
+                let color = match &glyph.color {
+                    Some(rgba) => Rgb(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]),
+                    None => color,
+                };
                 canvas.blend_px(x, y, color, cov as f32 / 255.0);
             }
         }

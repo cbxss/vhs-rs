@@ -37,16 +37,37 @@ pub mod term;
 pub mod theme;
 pub mod render {
     pub mod chrome;
+    mod fallback;
     pub mod font;
     pub mod grid;
     mod renderer;
     pub use renderer::*;
 }
 pub mod encode {
+    /// Receives rendered frames with their session timestamps.
+    pub trait FrameSink {
+        /// Shows `rgba` from `timestamp` until the next frame.
+        ///
+        /// # Errors
+        /// Returns any I/O error from writing earlier frames.
+        fn push_frame(
+            &mut self,
+            timestamp: std::time::Duration,
+            rgba: &[u8],
+        ) -> std::io::Result<()>;
+
+        /// Writes what is still pending and finalizes the output.
+        ///
+        /// # Errors
+        /// Returns any I/O error from finalizing the output.
+        fn finish(self) -> std::io::Result<()>;
+    }
+
     pub mod cast;
     pub mod gif;
     pub mod png;
     pub mod txt;
+    pub mod video;
 }
 
 pub mod artifacts;

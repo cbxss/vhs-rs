@@ -1,14 +1,19 @@
-//! Embedded JetBrains Mono fonts, cell metrics, and a rasterized glyph cache.
+//! The terminal font (embedded JetBrains Mono, or an installed family from
+//! `Set FontFamily`), cell metrics, and a rasterized glyph cache.
 //!
 //! Characters the main font lacks fall back to a single symbols-only Nerd
 //! Font (powerline/devicons/codicons/etc., regular weight — icons have no
 //! bold/italic), which keeps the embedded payload small compared to shipping
-//! four fully patched Nerd Font variants.
+//! four fully patched Nerd Font variants. Emoji, CJK and other scripts then
+//! come from [`super::fallback`].
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use fontdue::{Font, FontSettings};
+use unicode_width::UnicodeWidthChar;
+
+use super::fallback::{self, GlyphBox};
 
 const REGULAR: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
 const BOLD: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf");
@@ -21,11 +26,24 @@ const SYMBOLS: &[u8] = include_bytes!("../../assets/fonts/SymbolsNerdFontMono-Re
 /// Glyph used when the font has no coverage for a character.
 const REPLACEMENT: char = '\u{25A1}'; // WHITE SQUARE
 
-/// A rasterized glyph: fontdue placement metrics plus an 8-bit coverage map.
+/// Bitmap placement relative to the cell's left edge and the baseline
+/// (`ymin` is the bottom edge, positive up).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlyphMetrics {
+    pub xmin: i32,
+    pub ymin: i32,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// A rasterized glyph: placement metrics plus an 8-bit coverage map.
 #[derive(Debug)]
 pub struct CachedGlyph {
-    pub metrics: fontdue::Metrics,
+    pub metrics: GlyphMetrics,
     pub bitmap: Vec<u8>,
+    /// Color glyphs (emoji) carry their own RGBA pixels, drawn as is instead
+    /// of in the cell's foreground color.
+    pub color: Option<Vec<u8>>,
 }
 
 /// Grid layout metrics for a font size + line height + letter spacing.
@@ -46,18 +64,67 @@ pub struct Metrics {
     pub px: f32,
 }
 
-/// The four embedded JetBrains Mono variants, the symbols fallback font, and
-/// a glyph cache, all at one fixed pixel size.
-///
-/// Only the regular variant is parsed eagerly (metrics need it); the other
-/// variants and the symbols font parse lazily on first use, so runs that
-/// never rasterize styled text (or never rasterize at all) skip the cost.
-pub struct FontSet {
+/// Regular, bold, italic and bold-italic of one family. Only the regular
+/// variant is parsed eagerly (metrics need it); the others parse on first use.
+struct Family {
     regular: Font,
     bold: OnceCell<Font>,
     italic: OnceCell<Font>,
     bold_italic: OnceCell<Font>,
+    /// Installed family name; `None` for the embedded JetBrains Mono.
+    name: Option<String>,
+}
+
+impl Family {
+    fn embedded() -> Self {
+        Self::with_regular(load(REGULAR), None)
+    }
+
+    /// An installed family, if the system has it and it can be parsed.
+    fn installed(name: &str) -> Option<Self> {
+        let regular = load_installed(name, false, false)?;
+        // Metrics need both; a font without them can't drive the grid.
+        regular.horizontal_line_metrics(16.0)?;
+        (regular.metrics('0', 16.0).advance_width >= 1.0)
+            .then(|| Self::with_regular(regular, Some(name.to_string())))
+    }
+
+    fn with_regular(regular: Font, name: Option<String>) -> Self {
+        Self {
+            regular,
+            bold: OnceCell::new(),
+            italic: OnceCell::new(),
+            bold_italic: OnceCell::new(),
+            name,
+        }
+    }
+
+    fn pick(&self, bold: bool, italic: bool) -> &Font {
+        let (cell, bytes) = match (bold, italic) {
+            (false, false) => return &self.regular,
+            (true, false) => (&self.bold, BOLD),
+            (false, true) => (&self.italic, ITALIC),
+            (true, true) => (&self.bold_italic, BOLD_ITALIC),
+        };
+        cell.get_or_init(|| match &self.name {
+            None => load(bytes),
+            Some(name) => {
+                load_installed(name, bold, italic).unwrap_or_else(|| self.regular.clone())
+            }
+        })
+    }
+}
+
+/// The terminal font, its fallbacks, and a glyph cache, all at one fixed
+/// pixel size. Fonts parse lazily, so runs that never rasterize styled text
+/// (or never rasterize at all) skip the cost.
+pub struct FontSet {
+    main: Family,
+    /// Set when `main` is an installed family: covers what it lacks.
+    embedded: OnceCell<Family>,
     symbols: OnceCell<Font>,
+    /// Requested families when none of them is installed.
+    missing_family: Option<String>,
     px: f32,
     cache: HashMap<(char, bool, bool), CachedGlyph>,
     /// Running max of `ymin + height` over every cached glyph: how far above
@@ -83,20 +150,85 @@ fn load(bytes: &[u8]) -> Font {
     Font::from_bytes(bytes, FontSettings::default()).expect("embedded font must parse")
 }
 
+/// Loads the installed face closest to the requested style.
+fn load_installed(name: &str, bold: bool, italic: bool) -> Option<Font> {
+    let db = &fallback::system().db;
+    let id = db.query(&fontdb::Query {
+        families: &[fontdb::Family::Name(name)],
+        weight: if bold {
+            fontdb::Weight::BOLD
+        } else {
+            fontdb::Weight::NORMAL
+        },
+        style: if italic {
+            fontdb::Style::Italic
+        } else {
+            fontdb::Style::Normal
+        },
+        ..fontdb::Query::default()
+    })?;
+    db.with_face_data(id, |data, collection_index| {
+        let settings = FontSettings {
+            collection_index,
+            ..FontSettings::default()
+        };
+        Font::from_bytes(data, settings).ok()
+    })?
+}
+
+/// Families the embedded fonts already cover (JetBrains Mono, its Nerd Font
+/// patched variants, and the generic name).
+fn is_embedded_family(name: &str) -> bool {
+    let compact = name.replace(' ', "").to_ascii_lowercase();
+    compact.starts_with("jetbrainsmono") || compact == "monospace"
+}
+
 impl FontSet {
     /// Loads the embedded fonts for rasterization at `px` pixels.
     pub fn new(px: f32) -> Self {
+        Self::with_family(px, None)
+    }
+
+    /// Like [`FontSet::new`], but with the first installed family of a
+    /// comma-separated list as the terminal font. Falls back to the embedded
+    /// one when none is installed (see [`FontSet::missing_family`]).
+    pub fn with_family(px: f32, families: Option<&str>) -> Self {
+        let mut main = None;
+        let mut missing_family = None;
+        if let Some(list) = families {
+            let mut names = list
+                .split(',')
+                .map(|n| n.trim().trim_matches(['"', '\'']))
+                .filter(|n| !n.is_empty())
+                .peekable();
+            if names.peek().is_some() {
+                main = names.find_map(|name| {
+                    if is_embedded_family(name) {
+                        Some(Family::embedded())
+                    } else {
+                        Family::installed(name)
+                    }
+                });
+                if main.is_none() {
+                    missing_family = Some(list.to_string());
+                }
+            }
+        }
         Self {
-            regular: load(REGULAR),
-            bold: OnceCell::new(),
-            italic: OnceCell::new(),
-            bold_italic: OnceCell::new(),
+            main: main.unwrap_or_else(Family::embedded),
+            embedded: OnceCell::new(),
             symbols: OnceCell::new(),
+            missing_family,
             px,
             cache: HashMap::new(),
             max_rise: 0,
             min_ymin: 0,
         }
+    }
+
+    /// The requested font family, when it isn't installed.
+    pub fn missing_family(&self) -> Option<&str> {
+        self.missing_family.as_deref()
     }
 
     /// Vertical reach of every glyph rasterized so far, relative to the
@@ -114,12 +246,7 @@ impl FontSet {
 
     /// The font for an attribute combination (parsed on first use).
     pub fn pick(&self, bold: bool, italic: bool) -> &Font {
-        match (bold, italic) {
-            (false, false) => &self.regular,
-            (true, false) => self.bold.get_or_init(|| load(BOLD)),
-            (false, true) => self.italic.get_or_init(|| load(ITALIC)),
-            (true, true) => self.bold_italic.get_or_init(|| load(BOLD_ITALIC)),
-        }
+        self.main.pick(bold, italic)
     }
 
     /// The symbols fallback font (parsed on first use).
@@ -158,28 +285,15 @@ impl FontSet {
 
     /// Rasterizes (or returns the cached) glyph for a character + attributes.
     ///
-    /// Resolution order: the style's JetBrains Mono variant, then the symbols
-    /// fallback font (regular weight regardless of style — icons have no
-    /// bold/italic), then U+25A1 WHITE SQUARE from the main font, then a
-    /// blank glyph. The cache is keyed by (char, bold, italic); the cached
-    /// entry simply holds whatever font rasterized it.
+    /// Resolution order: the terminal font in that style, embedded JetBrains
+    /// Mono, the symbols font (regular weight regardless of style — icons
+    /// have no bold/italic), system fonts, the embedded emoji font, then
+    /// U+25A1 WHITE SQUARE. The cache is keyed by (char, bold, italic); the
+    /// cached entry simply holds whatever font rasterized it.
     pub fn glyph(&mut self, ch: char, bold: bool, italic: bool) -> &CachedGlyph {
         let key = (ch, bold, italic);
         if !self.cache.contains_key(&key) {
-            let entry = {
-                let main = self.pick(bold, italic);
-                let (font, drawn) = if main.lookup_glyph_index(ch) != 0 {
-                    (main, ch)
-                } else if self.symbols().lookup_glyph_index(ch) != 0 {
-                    (self.symbols(), ch)
-                } else if main.lookup_glyph_index(REPLACEMENT) != 0 {
-                    (main, REPLACEMENT)
-                } else {
-                    (main, ' ')
-                };
-                let (metrics, bitmap) = font.rasterize(drawn, self.px);
-                CachedGlyph { metrics, bitmap }
-            };
+            let entry = self.rasterize(ch, bold, italic);
             self.max_rise = self
                 .max_rise
                 .max(entry.metrics.ymin + entry.metrics.height as i32);
@@ -187,6 +301,46 @@ impl FontSet {
             self.cache.insert(key, entry);
         }
         &self.cache[&key]
+    }
+
+    fn rasterize(&self, ch: char, bold: bool, italic: bool) -> CachedGlyph {
+        let has = |font: &Font, ch| font.lookup_glyph_index(ch) != 0;
+        let draw = |font: &Font, ch| {
+            let (m, bitmap) = font.rasterize(ch, self.px);
+            CachedGlyph {
+                metrics: GlyphMetrics {
+                    xmin: m.xmin,
+                    ymin: m.ymin,
+                    width: m.width,
+                    height: m.height,
+                },
+                bitmap,
+                color: None,
+            }
+        };
+        let main = self.pick(bold, italic);
+        if has(main, ch) {
+            return draw(main, ch);
+        }
+        let embedded = if self.main.name.is_some() {
+            self.embedded
+                .get_or_init(Family::embedded)
+                .pick(bold, italic)
+        } else {
+            main
+        };
+        if has(embedded, ch) {
+            return draw(embedded, ch);
+        }
+        if has(self.symbols(), ch) {
+            return draw(self.symbols(), ch);
+        }
+        let cells = if ch.width() == Some(2) { 2.0 } else { 1.0 };
+        let fit = GlyphBox {
+            width: self.main.regular.metrics('0', self.px).advance_width * cells,
+            px: self.px,
+        };
+        fallback::glyph(ch, fit).unwrap_or_else(|| draw(embedded, REPLACEMENT))
     }
 }
 
@@ -281,9 +435,42 @@ mod tests {
     #[test]
     fn missing_glyph_falls_back() {
         let mut fonts = FontSet::new(22.0);
-        // Neither JetBrains Mono nor the symbols font covers CJK; must not
-        // panic and should draw the replacement square (which has ink).
-        let g = fonts.glyph('\u{4E2D}', false, false);
+        // A noncharacter no font covers: must not panic and should draw the
+        // replacement square (which has ink).
+        let g = fonts.glyph('\u{10FFFE}', false, false);
         assert!(g.bitmap.iter().any(|&c| c > 0), "replacement glyph has ink");
+    }
+
+    #[test]
+    fn emoji_never_render_as_the_replacement_square() {
+        let mut fonts = FontSet::new(22.0);
+        let square = fonts.glyph('\u{10FFFE}', false, false).bitmap.clone();
+        for ch in ['🚀', '😀', '✅', '🔥'] {
+            let g = fonts.glyph(ch, false, false);
+            assert!(
+                g.bitmap.iter().any(|&c| c > 0) && g.bitmap != square,
+                "{ch}"
+            );
+        }
+    }
+
+    #[test]
+    fn font_family_resolution() {
+        let embedded = FontSet::new(22.0).metrics(1.0, 1.0);
+        for name in [
+            "JetBrains Mono",
+            "JetBrainsMono Nerd Font Mono",
+            "monospace",
+        ] {
+            let fonts = FontSet::with_family(22.0, Some(name));
+            assert_eq!(fonts.missing_family(), None, "{name}");
+            assert_eq!(fonts.metrics(1.0, 1.0), embedded, "{name}");
+        }
+        let fonts = FontSet::with_family(22.0, Some("No Such Font 123"));
+        assert_eq!(fonts.missing_family(), Some("No Such Font 123"));
+        assert_eq!(fonts.metrics(1.0, 1.0), embedded);
+        // A list falls through to the first available family.
+        let fonts = FontSet::with_family(22.0, Some("No Such Font 123, 'JetBrains Mono'"));
+        assert_eq!(fonts.missing_family(), None);
     }
 }

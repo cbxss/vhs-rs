@@ -18,6 +18,7 @@ use crate::report::{CommandStatus, ReportBuilder};
 use crate::resolve::{Resolved, resolve_commands};
 use crate::token::TokenType;
 
+pub mod mcp;
 mod protocol;
 
 const TAPE_NAME: &str = "repl";
@@ -433,6 +434,8 @@ fn add_output(
             "golden text Output targets must be declared before the repl shell spawns",
         ));
     }
+
+    evaluator::require_ffmpeg(ext).map_err(StepFailure::runtime)?;
 
     if spawned
         && ext == ".jsonl"

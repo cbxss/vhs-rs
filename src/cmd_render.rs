@@ -23,13 +23,15 @@ use crate::term::Term;
 use crate::theme::{self, Theme};
 use crate::timeline::{self, read_timeline};
 
+const OUTPUT_FORMATS: &str = ".gif, .mp4, .webm, .png, .txt, .cast, or a frames/ directory";
+
 /// Everything `vhs-rs render` was asked to do (mirrors the CLI flags).
 #[derive(Debug)]
 pub struct RenderRequest {
     /// Input timeline: `.jsonl` or `.cast`.
     pub input: String,
     /// Output paths; the extension picks the encoder
-    /// (`.gif`/`.png`/`.txt`/`.cast`).
+    /// (`.gif`/`.mp4`/`.webm`/`.png`/`.txt`/`.cast`, or `dir/` for frames).
     pub outputs: Vec<String>,
     /// Theme override (builtin name or inline JSON). Overrides the recorded
     /// theme *and* mutes recorded mid-run theme changes.
@@ -67,15 +69,20 @@ struct Loaded {
 pub fn render(req: &RenderRequest) -> i32 {
     // Validate the request before doing any work.
     if req.outputs.is_empty() {
-        eprintln!("vhs-rs: render needs at least one -o output (.gif/.png/.txt/.cast)");
+        eprintln!("vhs-rs: render needs at least one -o output ({OUTPUT_FORMATS})");
         return ExitKind::Parse as i32;
     }
     for out in &req.outputs {
-        if !matches!(extension(out), ".gif" | ".png" | ".txt" | ".cast") {
-            eprintln!(
-                "vhs-rs: unsupported render output {out}: expected .gif, .png, .txt, or .cast"
-            );
+        if !matches!(
+            extension(out),
+            ".gif" | ".mp4" | ".webm" | "/" | ".png" | ".txt" | ".cast"
+        ) {
+            eprintln!("vhs-rs: unsupported render output {out}: expected one of {OUTPUT_FORMATS}");
             return ExitKind::Parse as i32;
+        }
+        if let Err(msg) = crate::evaluator::require_ffmpeg(extension(out)) {
+            eprintln!("vhs-rs: {msg}");
+            return ExitKind::Runtime as i32;
         }
     }
     let theme_override = match &req.theme {
@@ -136,11 +143,19 @@ pub fn render(req: &RenderRequest) -> i32 {
         loaded.rows,
     );
 
+    if let Some(name) = renderer.missing_font_family()
+        && !req.quiet
+    {
+        eprintln!(
+            "vhs-rs: warning: font {name:?} is not installed; using the built-in JetBrains Mono"
+        );
+    }
+
     let mut exit = ExitKind::Success;
     for out in &req.outputs {
         let path = Path::new(out);
         let result = match extension(out) {
-            ".gif" => {
+            ext @ (".gif" | ".mp4" | ".webm" | "/") => {
                 let spec = ReplaySpec {
                     max_fps: loaded.max_fps,
                     playback_speed: loaded.playback_speed,
@@ -149,13 +164,12 @@ pub fn render(req: &RenderRequest) -> i32 {
                     initial_theme: loaded.theme.clone(),
                     theme_timeline: loaded.theme_timeline.clone(),
                 };
-                replay::encode_gif(
-                    path,
-                    &spec,
-                    &mut renderer,
-                    &events,
-                    (loaded.cols, loaded.rows),
-                )
+                let size = (loaded.cols, loaded.rows);
+                if ext == ".gif" {
+                    replay::encode_gif(path, &spec, &mut renderer, &events, size)
+                } else {
+                    replay::encode_video(out, &spec, &mut renderer, &events, size)
+                }
             }
             ".png" => {
                 let term = final_screen(&events, loaded.cols, loaded.rows);
@@ -218,7 +232,11 @@ fn final_screen(events: &[SessionEvent], cols: usize, rows: usize) -> Term {
     term
 }
 
+/// The extension including its dot, or `/` for a directory.
 fn extension(path: &str) -> &str {
+    if path.ends_with('/') {
+        return "/";
+    }
     path.rfind('.').map_or("", |i| &path[i..])
 }
 

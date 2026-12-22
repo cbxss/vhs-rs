@@ -8,7 +8,7 @@
 
 use crate::artifacts::ArtifactRegistry;
 use crate::command::Command;
-use crate::encode::{cast, png, txt};
+use crate::encode::{cast, png, txt, video};
 use crate::error::ExitKind;
 use crate::keys;
 use crate::render::{BarStyle, MarginFill, RenderOptions, Renderer};
@@ -393,10 +393,27 @@ impl Engine {
 
         // ---- Renderer + geometry (cols/rows derive from font metrics).
         let renderer = Renderer::new(settings.render.clone(), settings.theme.clone());
+        if let Some(name) = renderer.missing_font_family()
+            && !quiet
+        {
+            eprintln!(
+                "vhs-rs: warning: font {name:?} is not installed; using the built-in JetBrains Mono"
+            );
+        }
+        for (ext, _) in outputs {
+            require_ffmpeg(ext)?;
+        }
         let (cols, rows) = renderer.term_size();
         if cols < 10 || rows < 2 {
             return Err(format!(
-                "terminal too small: {cols}x{rows} cells (check Width/Height/Padding/FontSize)"
+                "terminal too small: {cols}x{rows} cells (check Width/Height/Columns/Rows/Padding/FontSize)"
+            ));
+        }
+        let (width, height) = (renderer.options().width, renderer.options().height);
+        if width.max(height) > usize::from(u16::MAX) {
+            return Err(format!(
+                "canvas too large: {width}x{height} pixels (at most {} per side)",
+                u16::MAX
             ));
         }
 
@@ -553,6 +570,29 @@ impl Engine {
         self.golden.record(&self.session.term().text());
     }
 
+    /// Waits briefly for output to stop changing.
+    pub(crate) async fn settle_output(&mut self) {
+        quiesce(
+            &mut self.session,
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        )
+        .await;
+        self.recorder.sync_events(&self.session);
+    }
+
+    /// The current screen text and cursor, as in `Screen` command detail.
+    pub(crate) fn screen(&mut self) -> serde_json::Value {
+        let _ = self.session.drain();
+        screen_detail(self.session.term())
+    }
+
+    /// The current screen as PNG bytes.
+    pub(crate) fn screenshot_png(&mut self) -> Vec<u8> {
+        let _ = self.session.drain();
+        png::png_bytes(self.renderer.render(&self.session.term().snapshot()))
+    }
+
     /// Failure forensics: dump exactly what the terminal showed.
     pub(crate) fn write_forensics(&mut self) {
         let _ = self.session.drain();
@@ -597,7 +637,7 @@ impl Engine {
                     let canvas = self.renderer.render(&self.session.term().snapshot());
                     png::write_png(Path::new(path), canvas).map(|_| ArtifactKind::Png)
                 }
-                ".gif" => {
+                ".gif" | ".mp4" | ".webm" | "/" => {
                     let spec = ReplaySpec {
                         max_fps: self.settings.max_fps,
                         playback_speed: self.settings.playback_speed,
@@ -610,18 +650,22 @@ impl Engine {
                     // the pre-Hide frame inherits the whole hidden span as
                     // its delay (VHS cuts hidden sections; so do we).
                     let events = crate::timeline::collapse_hidden(self.session.events());
-                    let result = replay::encode_gif(
-                        Path::new(path),
-                        &spec,
-                        &mut self.renderer,
-                        &events,
-                        (self.cols, self.rows),
-                    );
+                    let size = (self.cols, self.rows);
+                    let renderer = &mut self.renderer;
+                    let result = if ext == ".gif" {
+                        replay::encode_gif(Path::new(path), &spec, renderer, &events, size)
+                    } else {
+                        replay::encode_video(path, &spec, renderer, &events, size)
+                    };
                     // The replay leaves the renderer on the timeline's last
                     // theme; later renders (Output .png, forensics) must use
                     // the run's final theme.
                     self.renderer.set_theme(self.settings.theme.clone());
-                    result.map(|_| ArtifactKind::Gif)
+                    result.map(|()| match ext.as_str() {
+                        ".gif" => ArtifactKind::Gif,
+                        "/" => ArtifactKind::Frames,
+                        _ => ArtifactKind::Video,
+                    })
                 }
                 ".cast" => cast::write_cast(
                     Path::new(path),
@@ -1328,9 +1372,12 @@ pub(crate) fn apply_setting(settings: &mut Settings, cmd: &Command, quiet: bool)
     match cmd.options.as_str() {
         "Shell" => settings.shell = v.into(),
         "FontSize" => set_f32(&mut settings.render.font_size, "FontSize", v, &warn),
-        "FontFamily" => warn(format!(
-            "Set FontFamily {v}: vhs_rs uses the embedded JetBrains Mono; ignored"
-        )),
+        // Resolved when the renderer is built (Engine::spawn warns when the
+        // family isn't installed).
+        "FontFamily" => settings.render.font_family = Some(v.into()),
+        // Range-checked by validate().
+        "Columns" => settings.render.columns = v.parse().ok(),
+        "Rows" => settings.render.rows = v.parse().ok(),
         "Width" => set_usize(&mut settings.render.width, "Width", v, &warn),
         "Height" => set_usize(&mut settings.render.height, "Height", v, &warn),
         "Padding" => set_usize(&mut settings.render.padding, "Padding", v, &warn),
@@ -1452,6 +1499,16 @@ fn shell_argv(shell: &str) -> Vec<String> {
         "fish" => vec!["fish".into(), "--no-config".into(), "-i".into()],
         custom => custom.split_whitespace().map(String::from).collect(),
     }
+}
+
+/// Fails early, before a tape runs, when an output needs a missing ffmpeg.
+pub(crate) fn require_ffmpeg(ext: &str) -> Result<(), String> {
+    if video::needs_ffmpeg(ext) && which("ffmpeg", None).is_none() {
+        return Err(format!(
+            "{ext} output needs ffmpeg, which is not on PATH; install it or use .gif"
+        ));
+    }
+    Ok(())
 }
 
 /// Finds `bin` on `env_path` (the child's `Env PATH` override) or the

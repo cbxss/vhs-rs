@@ -236,7 +236,7 @@ fn bad_inputs_exit_two_write_failures_exit_four() {
     // Unsupported output extension: usage error before any work.
     let out = record_session(&dir, "Type \"echo e\"\nEnter\nWait\n");
     assert!(out.status.success());
-    let out = render(&dir, &["session.jsonl", "-o", "x.webm"]);
+    let out = render(&dir, &["session.jsonl", "-o", "x.avi"]);
     assert_eq!(out.status.code(), Some(2));
 
     // Unknown theme name.

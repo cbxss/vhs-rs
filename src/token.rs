@@ -79,6 +79,8 @@ pub enum TokenType {
     PlaybackSpeed,
     Height,
     Width,
+    Rows,
+    Columns,
     LetterSpacing,
     LineHeight,
     TypingSpeed,
@@ -165,6 +167,8 @@ const KEYWORDS: &[(TokenType, &str)] = &[
     (TokenType::Padding, "Padding"),
     (TokenType::Theme, "Theme"),
     (TokenType::Width, "Width"),
+    (TokenType::Rows, "Rows"),
+    (TokenType::Columns, "Columns"),
     (TokenType::LoopOffset, "LoopOffset"),
     (TokenType::WaitTimeout, "WaitTimeout"),
     (TokenType::WaitPattern, "WaitPattern"),
@@ -213,6 +217,8 @@ pub fn is_setting(t: TokenType) -> bool {
             | PlaybackSpeed
             | Height
             | Width
+            | Rows
+            | Columns
             | Padding
             | LoopOffset
             | MarginFill

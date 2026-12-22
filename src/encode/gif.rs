@@ -125,11 +125,32 @@ struct Palette {
     map: HashMap<[u8; 3], u8>,
     /// Flat `[r, g, b, ...]`, `map.len() * 3` bytes, in index order.
     colors: Vec<u8>,
+    /// Memoized [`Palette::nearest`] results.
+    near: HashMap<[u8; 3], u8>,
 }
 
 impl Palette {
     fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// Index for `rgb`, or for the closest color once the table is full.
+    fn nearest(&mut self, rgb: [u8; 3]) -> u8 {
+        if let Some(i) = self.index(rgb).or_else(|| self.near.get(&rgb).copied()) {
+            return i;
+        }
+        let distance = |c: &[u8; 3]| -> u32 {
+            c.iter()
+                .zip(rgb)
+                .map(|(&a, b)| u32::from(a.abs_diff(b)).pow(2))
+                .sum()
+        };
+        let i = (0u8..=255)
+            .zip(self.colors.as_chunks::<3>().0)
+            .min_by_key(|(_, c)| distance(c))
+            .map_or(0, |(i, _)| i);
+        self.near.insert(rgb, i);
+        i
     }
 
     /// Index for `rgb`, inserting it if the table has room. `None` when the
@@ -320,6 +341,16 @@ fn crop(buf: &[u8], full_width: usize, bpp: usize, rect: (usize, usize, usize, u
     out
 }
 
+impl super::FrameSink for GifEncoder {
+    fn push_frame(&mut self, timestamp: Duration, rgba: &[u8]) -> io::Result<()> {
+        Self::push_frame(self, timestamp, rgba)
+    }
+
+    fn finish(self) -> io::Result<()> {
+        Self::finish(self).map(|_| ())
+    }
+}
+
 impl GifEncoder {
     /// Creates `path` (and any missing parent directories). The GIF header
     /// is written lazily — see module docs on the global-palette strategy —
@@ -356,10 +387,9 @@ impl GifEncoder {
     /// are appended at the end, delays travel with their frames, and total
     /// duration is unchanged. Clamped to 0..=100; 0 disables rotation.
     ///
-    /// Requires the global-palette (buffered) path: if encoding falls back
-    /// to per-frame palettes (>256 unique colors or the memory cap), frames
-    /// have already streamed to disk in original order and
-    /// [`GifEncoder::finish`] returns an error.
+    /// Requires buffering every frame against one palette: colors past the
+    /// 256th map to their nearest neighbor, and a recording over the memory
+    /// cap makes [`GifEncoder::finish`] return an error.
     pub fn set_loop_offset(&mut self, percent: f64) {
         self.loop_offset_percent = percent.clamp(0.0, 100.0);
     }
@@ -465,9 +495,8 @@ impl GifEncoder {
             Sink::Streaming { encoder, .. } => {
                 if self.loop_offset_percent > 0.0 {
                     return Err(io::Error::other(
-                        "LoopOffset requires the global-palette path (at most 256 unique \
-                         colors and a recording small enough to buffer); this recording \
-                         fell back to per-frame palettes",
+                        "LoopOffset needs the whole recording in memory, and this one is \
+                         too long; shorten it or drop LoopOffset",
                     ));
                 }
                 (encoder.into_inner()?, PaletteMode::PerFrame)
@@ -519,6 +548,18 @@ impl GifEncoder {
             let px = rgba.len() / 4;
             let within_budget = (frames.len() + 1).saturating_mul(px) <= MAX_BUFFERED_BYTES;
             if within_budget && let Some(indices) = palette.index_frame(rgba) {
+                frames.push(IndexedFrame { indices, delay_cs });
+                return Ok(());
+            }
+            // Rotation needs every frame in memory, so with a loop offset
+            // surplus colors (color emoji, gradients) are approximated.
+            if within_budget && self.loop_offset_percent > 0.0 {
+                let indices = rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| palette.nearest([p[0], p[1], p[2]]))
+                    .collect();
                 frames.push(IndexedFrame { indices, delay_cs });
                 return Ok(());
             }
@@ -1084,26 +1125,21 @@ mod tests {
     }
 
     #[test]
-    fn loop_offset_errors_after_palette_fallback() {
-        let path = tmp_path("loopoffset-fallback.gif");
+    fn loop_offset_survives_more_than_256_colors() {
+        let path = tmp_path("loopoffset-colors.gif");
         let mut enc = GifEncoder::create(&path, GifOptions::new(20, 20)).unwrap();
-        enc.set_loop_offset(25.0);
+        enc.set_loop_offset(50.0);
 
-        // >256 unique colors forces streaming fallback; frames are already
-        // on disk in original order, so LoopOffset cannot be honored.
-        let mut f0 = Vec::with_capacity(20 * 20 * 4);
+        let mut colorful = Vec::with_capacity(20 * 20 * 4);
         for i in 0..400u16 {
-            f0.extend_from_slice(&[(i % 256) as u8, (i / 256) as u8 * 90 + 10, 77, 255]);
+            colorful.extend_from_slice(&[(i % 256) as u8, (i / 256) as u8 * 90 + 10, 77, 255]);
         }
-        enc.push_frame(ms(0), &f0).unwrap();
+        enc.push_frame(ms(0), &colorful).unwrap();
         enc.push_frame(ms(100), &patterned_two_colors()).unwrap();
 
-        let err = enc.finish().unwrap_err();
-        assert!(
-            err.to_string().contains("LoopOffset"),
-            "error should mention LoopOffset: {err}"
-        );
-
+        let stats = enc.finish().unwrap();
+        assert_eq!(stats.palette, PaletteMode::Global(256));
+        assert_eq!(stats.frames_written, 2);
         std::fs::remove_file(&path).ok();
     }
 

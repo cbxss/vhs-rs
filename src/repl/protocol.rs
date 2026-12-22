@@ -6,7 +6,7 @@ use super::*;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-mod request;
+pub(super) mod request;
 use request::{Operation, Request, commands};
 
 const MAX_REQUEST: usize = 1024 * 1024;
@@ -245,7 +245,7 @@ fn stop(state: &mut ReplState<'_>, reason: &str, message: &str) {
     state.report.set_failure(None, reason, message);
 }
 
-fn command_result(id: Value, events: &[u8]) -> Result<Value, serde_json::Error> {
+pub(super) fn command_result(id: Value, events: &[u8]) -> Result<Value, serde_json::Error> {
     let records = events
         .split(|b| *b == b'\n')
         .filter(|s| !s.is_empty())

@@ -38,6 +38,8 @@ pub struct CommandRecord {
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
     Gif,
+    Video,
+    Frames,
     Png,
     Text,
     Golden,

@@ -895,18 +895,37 @@ fn test_capture() {
 }
 
 #[test]
-fn test_validate_rejects_video_outputs() {
-    let (cmds, errors) = parse_tape("Output x.mp4\nType \"hi\"\n");
-    // The parser itself accepts the mp4 output (VHS grammar compatibility)...
-    assert_eq!(cmds[0].command_type, Output);
-    assert_eq!(cmds[0].options, ".mp4");
-    // ...but validation rejects it, mentioning why.
+fn test_validate_outputs() {
+    for ok in ["x.gif", "x.mp4", "x.webm", "frames/"] {
+        let (_, errors) = parse_tape(&format!("Output {ok}\nType \"hi\"\n"));
+        assert!(errors.is_empty(), "{ok}: {errors:?}");
+    }
+    let (_, errors) = parse_tape("Output x.avi\n");
     assert_eq!(errors.len(), 1);
-    assert!(
-        errors[0].msg.contains("ffmpeg"),
-        "expected ffmpeg mention, got: {}",
-        errors[0].msg
-    );
+    assert!(errors[0].msg.contains("unsupported output format .avi"));
+}
+
+#[test]
+fn test_validate_grid_size() {
+    let (_, errors) = parse_tape("Set Rows 10\nSet Columns 40\nType \"x\"\n");
+    assert!(errors.is_empty(), "{errors:?}");
+    for (tape, want) in [
+        (
+            "Set Width 900\nSet Columns 40\n",
+            "cannot set both Width and Columns",
+        ),
+        (
+            "Set Rows 4\nSet Height 900\n",
+            "cannot set both Rows and Height",
+        ),
+        ("Set Rows 0\n", "Rows must be a whole number"),
+        ("Set Columns 9999\n", "Columns must be a whole number"),
+        ("Set Columns wide\n", "Columns must be a whole number"),
+    ] {
+        let (_, errors) = parse_tape(tape);
+        assert_eq!(errors.len(), 1, "{tape}: {errors:?}");
+        assert!(errors[0].msg.contains(want), "{tape}: {}", errors[0].msg);
+    }
 }
 
 #[test]
@@ -931,16 +950,10 @@ fn test_validate_allows_mid_tape_runtime_set() {
 
 #[test]
 fn test_validate_directly() {
-    let mut p = Parser::new("Output frames/\n");
+    let mut p = Parser::new("Output movie.avi\n");
     let cmds = p.parse();
     assert!(p.errors().is_empty());
-    let errors = validate(&cmds);
-    assert_eq!(errors.len(), 1);
-    assert!(
-        errors[0].msg.contains("PNG frame directories"),
-        "unexpected message: {}",
-        errors[0].msg
-    );
+    assert_eq!(validate(&cmds).len(), 1);
 }
 
 /// vhs_rs fix over VHS: `Home` is a working keypress (VHS defines the token but

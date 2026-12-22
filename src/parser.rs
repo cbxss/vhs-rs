@@ -3,7 +3,7 @@
 //! Faithful port of vhs/parser/parser.go (two-token lookahead recursive
 //! descent), extended with `Assert`, `Capture`, and `Screen`, plus a
 //! `validate` pass that rejects things VHS accepts but vhs_rs cannot execute
-//! (video outputs, mid-tape geometry changes) so `vhs_rs check` catches them
+//! (unknown output formats, mid-tape geometry changes) so `vhs_rs check` catches them
 //! before a run.
 
 use crate::command::Command;
@@ -678,8 +678,14 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Output extensions vhs_rs can produce.
-const SUPPORTED_OUTPUTS: &[&str] = &[".gif", ".png", ".txt", ".ascii", ".test", ".cast", ".jsonl"];
+/// Output extensions vhs_rs can produce (besides `dir/` for PNG frames).
+/// `.mp4` and `.webm` additionally need ffmpeg at run time.
+const SUPPORTED_OUTPUTS: &[&str] = &[
+    ".gif", ".mp4", ".webm", ".png", ".txt", ".ascii", ".test", ".cast", ".jsonl",
+];
+
+/// Upper bound for `Set Rows` / `Set Columns`; keeps canvases allocatable.
+const MAX_GRID: usize = 1000;
 
 /// Settings that may change mid-tape (everything else is frozen once the
 /// terminal has spawned, because canvas geometry is fixed).
@@ -695,26 +701,13 @@ pub(crate) fn is_runtime_setting(name: &str) -> bool {
 pub fn validate(commands: &[Command]) -> Vec<ParseError> {
     let mut errors = Vec::new();
     let mut started = false;
+    let mut sized: Vec<&str> = Vec::new();
 
     for cmd in commands {
         match cmd.command_type {
             TokenType::Output => {
                 let ext = cmd.options.as_str();
-                if cmd.args.ends_with('/') {
-                    errors.push(ParseError::new(
-                        cmd.token.clone(),
-                        "PNG frame directories are not supported by vhs_rs",
-                    ));
-                } else if ext == ".mp4" || ext == ".webm" {
-                    errors.push(ParseError::new(
-                        cmd.token.clone(),
-                        format!(
-                            "video output ({}) requires ffmpeg; vhs_rs supports {}",
-                            ext,
-                            SUPPORTED_OUTPUTS.join("/")
-                        ),
-                    ));
-                } else if !SUPPORTED_OUTPUTS.contains(&ext) {
+                if !cmd.args.ends_with('/') && !SUPPORTED_OUTPUTS.contains(&ext) {
                     errors.push(ParseError::new(
                         cmd.token.clone(),
                         format!(
@@ -733,6 +726,34 @@ pub fn validate(commands: &[Command]) -> Vec<ParseError> {
                             "Set {} cannot appear after commands have started \
                              (terminal geometry is fixed once the shell spawns); \
                              move it to the top of the tape",
+                            cmd.options
+                        ),
+                    ));
+                }
+                let conflict = match cmd.options.as_str() {
+                    "Width" => "Columns",
+                    "Columns" => "Width",
+                    "Height" => "Rows",
+                    "Rows" => "Height",
+                    _ => continue,
+                };
+                if sized.contains(&conflict) {
+                    errors.push(ParseError::new(
+                        cmd.token.clone(),
+                        format!("cannot set both {conflict} and {}", cmd.options),
+                    ));
+                }
+                sized.push(&cmd.options);
+                if matches!(cmd.options.as_str(), "Rows" | "Columns")
+                    && !cmd
+                        .args
+                        .parse()
+                        .is_ok_and(|n: usize| (1..=MAX_GRID).contains(&n))
+                {
+                    errors.push(ParseError::new(
+                        cmd.token.clone(),
+                        format!(
+                            "{} must be a whole number from 1 to {MAX_GRID}",
                             cmd.options
                         ),
                     ));

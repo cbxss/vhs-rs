@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::encode::gif;
+use crate::encode::{FrameSink, gif, video::FixedRate};
 use crate::render::Renderer;
 use crate::snapshot::{Cursor, GridSnapshot, SessionEvent, SessionEventKind};
 use crate::term::Term;
@@ -55,9 +55,7 @@ pub fn encode_gif(
     events: &[SessionEvent],
     size: (usize, usize),
 ) -> std::io::Result<()> {
-    let (cols, rows) = size;
-    let opts = renderer.options().clone();
-    let mut term = Term::new(cols, rows);
+    let opts = renderer.options();
     let mut enc = gif::GifEncoder::create(
         path,
         gif::GifOptions {
@@ -69,7 +67,42 @@ pub fn encode_gif(
     if let Some(p) = spec.loop_offset {
         enc.set_loop_offset(p);
     }
+    replay(enc, spec, renderer, events, size)
+}
 
+/// Like [`encode_gif`], for `.mp4`/`.webm` (needs ffmpeg on `PATH`) or, when
+/// `path` ends in `/`, a directory of numbered PNG frames. `loop_offset` only
+/// applies to looping GIFs and is ignored.
+///
+/// # Errors
+/// Returns any I/O error from the output, or ffmpeg's error message.
+pub fn encode_video(
+    path: &str,
+    spec: &ReplaySpec,
+    renderer: &mut Renderer,
+    events: &[SessionEvent],
+    size: (usize, usize),
+) -> std::io::Result<()> {
+    let opts = renderer.options();
+    let dims = (opts.width, opts.height);
+    let create = if path.ends_with('/') {
+        FixedRate::frames
+    } else {
+        FixedRate::video
+    };
+    let sink = create(Path::new(path), dims, spec.max_fps, spec.playback_speed)?;
+    replay(sink, spec, renderer, events, size)
+}
+
+/// The shared replay loop behind every animated output.
+fn replay<S: FrameSink>(
+    mut enc: S,
+    spec: &ReplaySpec,
+    renderer: &mut Renderer,
+    events: &[SessionEvent],
+    (cols, rows): (usize, usize),
+) -> std::io::Result<()> {
+    let mut term = Term::new(cols, rows);
     // Start from the initial theme; apply mid-run changes at their time.
     renderer.set_theme(spec.initial_theme.clone());
     let mut theme_idx = 0;
@@ -95,7 +128,7 @@ pub fn encode_gif(
 
     // Renders idle-gap blink toggles between the last frame and `until`.
     let synth = |renderer: &mut Renderer,
-                 enc: &mut gif::GifEncoder,
+                 enc: &mut S,
                  last: Option<Duration>,
                  snap: &GridSnapshot,
                  until: Duration|
@@ -157,8 +190,7 @@ pub fn encode_gif(
         enc.push_frame(end_time, &canvas.buf)?;
     }
 
-    enc.finish()?;
-    Ok(())
+    enc.finish()
 }
 
 /// Blink phase at absolute session time `t`: `true` = cursor shown.
