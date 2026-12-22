@@ -1,0 +1,62 @@
+name: vhs-rs terminal tests and GIFs
+description: Install vhs-rs and run .tape files that test terminal apps and record GIFs, without Chromium, ttyd or ffmpeg
+author: cbxss
+branding:
+  icon: terminal
+  color: purple
+
+inputs:
+  tapes:
+    description: Tapes to run, one path or glob per line (** works). Leave empty to only install vhs-rs.
+    default: ""
+  version:
+    description: Release to install, such as v0.4.0. Defaults to the tag this action is pinned to, else the latest release.
+    default: ""
+  timeout:
+    description: Time limit for each tape, such as 90s or 2m
+    default: 2m
+  working-directory:
+    description: Directory the tapes run in
+    default: .
+  artifact-name:
+    description: Name of the uploaded artifact with failure screenshots. Must be unique per job in a matrix.
+    default: vhs-rs-failures
+
+outputs:
+  failures:
+    description: Number of tapes that failed
+    value: ${{ steps.run.outputs.failures }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install vhs-rs
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        if [ -z "$INPUT_VERSION" ] && [[ "$ACTION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]]; then
+          INPUT_VERSION=$ACTION_REF
+        fi
+        export VHS_RS_VERSION=$INPUT_VERSION VHS_RS_INSTALL_DIR="$RUNNER_TEMP/vhs-rs/bin"
+        sh "$ACTION_PATH/install.sh"
+        echo "$VHS_RS_INSTALL_DIR" >> "$GITHUB_PATH"
+    - name: Run tapes
+      id: run
+      if: inputs.tapes != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        TAPES: ${{ inputs.tapes }}
+        TIMEOUT: ${{ inputs.timeout }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "$ACTION_PATH/action/run.sh"
+    - name: Upload failure screenshots
+      if: failure() && steps.run.outputs.evidence != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.run.outputs.evidence }}
+        if-no-files-found: ignore

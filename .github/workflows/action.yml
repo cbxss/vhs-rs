@@ -1,0 +1,38 @@
+name: Action
+
+# Tests the GitHub Action as users run it, against the latest release.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Passing tapes
+        uses: ./
+        with:
+          tapes: |
+            examples/quickstart.tape
+            examples/agent-*.tape
+      - name: Failing tape
+        id: failing
+        continue-on-error: true
+        uses: ./
+        with:
+          tapes: examples/failure-demo.tape
+          artifact-name: expected-failure-${{ matrix.os }}
+      - name: Check that the failure was reported
+        env:
+          OUTCOME: ${{ steps.failing.outcome }}
+          FAILURES: ${{ steps.failing.outputs.failures }}
+        run: test "$OUTCOME" = failure && test "$FAILURES" = 1
