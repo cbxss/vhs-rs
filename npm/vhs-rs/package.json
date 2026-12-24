@@ -1,6 +1,6 @@
 {
   "name": "@cbxss/vhs-rs",
-  "version": "0.4.0",
+  "version": "0.4.0-rc.1",
   "description": "Script, test, and record real terminals. Screenshots, GIFs, replay, and TypeScript control.",
   "type": "module",
   "exports": {
@@ -34,10 +34,10 @@
     "arm64"
   ],
   "optionalDependencies": {
-    "@cbxss/vhs-rs-linux-x64": "0.4.0",
-    "@cbxss/vhs-rs-linux-arm64": "0.4.0",
-    "@cbxss/vhs-rs-darwin-arm64": "0.4.0",
-    "@cbxss/vhs-rs-darwin-x64": "0.4.0"
+    "@cbxss/vhs-rs-linux-x64": "0.4.0-rc.1",
+    "@cbxss/vhs-rs-linux-arm64": "0.4.0-rc.1",
+    "@cbxss/vhs-rs-darwin-arm64": "0.4.0-rc.1",
+    "@cbxss/vhs-rs-darwin-x64": "0.4.0-rc.1"
   },
   "license": "MIT",
   "repository": {
