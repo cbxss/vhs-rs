@@ -36,6 +36,7 @@ pub mod term;
 
 pub mod theme;
 pub mod render {
+    mod boxes;
     pub mod chrome;
     mod fallback;
     pub mod font;

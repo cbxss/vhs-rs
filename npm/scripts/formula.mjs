@@ -31,7 +31,7 @@ async function system(name, os) {
 }
 
 process.stdout.write(`class VhsRs < Formula
-  desc "Script, test, and record terminals without a browser or ffmpeg"
+  desc "Script, test, and record terminals from .tape files"
   homepage "https://github.com/cbxss/vhs-rs"
   version "${tag.slice(1)}"
   license "MIT"

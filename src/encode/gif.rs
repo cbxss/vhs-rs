@@ -26,8 +26,8 @@
 //! accumulated palette as their local table, so they stay exact):
 //!
 //! - the unique-color count exceeds 256 (gradients, images), after which
-//!   each frame is indexed exactly when it fits in 256 colors and
-//!   NeuQuant-quantized otherwise;
+//!   each frame is indexed exactly when it fits in 256 colors; otherwise
+//!   near-identical shades merge, or NeuQuant quantizes photo-like frames;
 //! - the buffer grows past [`MAX_BUFFERED_BYTES`].
 //!
 //! # Dirty rects
@@ -96,7 +96,7 @@ pub enum PaletteMode {
     Global(usize),
     /// The recording exceeded 256 unique colors (or the frame buffer's
     /// memory cap), so frames carry local palettes: exact where a frame fits
-    /// in 256 colors, NeuQuant-quantized otherwise.
+    /// in 256 colors, reduced otherwise.
     PerFrame,
 }
 
@@ -180,6 +180,41 @@ impl Palette {
         }
         Some(out)
     }
+}
+
+/// Fits an image into 256 colors by merging near-identical shades, returning
+/// the flat palette and one index per pixel.
+///
+/// Antialiasing gives styled terminal frames hundreds of shades between a few
+/// real colors. NeuQuant samples pixels, so it turns small accents such as a
+/// colored prompt grey. Here each group of close shades becomes its most
+/// common member, which keeps every solid color exact. `None` if shades 16
+/// levels apart would have to merge (photos), where NeuQuant does better.
+fn merge_shades(rgba: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+    for &[r, g, b, _] in pixels {
+        *counts.entry([r, g, b]).or_default() += 1;
+    }
+    // Most common first; ties by value, so output is deterministic.
+    let mut colors: Vec<([u8; 3], usize)> = counts.into_iter().collect();
+    colors.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    (1..=4).find_map(|shift| {
+        let mut palette = Palette::default();
+        let mut groups: HashMap<[u8; 3], u8> = HashMap::new();
+        let mut index: HashMap<[u8; 3], u8> = HashMap::with_capacity(colors.len());
+        for &(rgb, _) in &colors {
+            let group = rgb.map(|c| c >> shift);
+            let i = match groups.get(&group) {
+                Some(&i) => i,
+                None => *groups.entry(group).or_insert(palette.index(rgb)?),
+            };
+            index.insert(rgb, i);
+        }
+        let indices = pixels.iter().map(|&[r, g, b, _]| index[&[r, g, b]]);
+        Some((palette.colors, indices.collect()))
+    })
 }
 
 /// A full-size indexed frame buffered until the global palette is final.
@@ -647,7 +682,7 @@ impl GifEncoder {
 
     /// Streams one frame immediately (fallback mode): dirty-rect cropped,
     /// indexed exactly against a frame-local palette when the region fits in
-    /// 256 colors, NeuQuant-quantized otherwise.
+    /// 256 colors, reduced otherwise.
     fn stream_frame(&mut self, rgba: &[u8], delay_cs: u16) -> io::Result<()> {
         let width = self.opts.width as usize;
         let height = self.opts.height as usize;
@@ -671,11 +706,18 @@ impl GifEncoder {
                 buffer: Cow::Owned(indices),
                 ..Frame::default()
             },
-            None => {
-                self.scratch.clear();
-                self.scratch.extend_from_slice(&region_buf);
-                Frame::from_rgba_speed(w as u16, h as u16, &mut self.scratch, 10)
-            }
+            None => match merge_shades(&region_buf) {
+                Some((colors, indices)) => Frame {
+                    palette: Some(colors),
+                    buffer: Cow::Owned(indices),
+                    ..Frame::default()
+                },
+                None => {
+                    self.scratch.clear();
+                    self.scratch.extend_from_slice(&region_buf);
+                    Frame::from_rgba_speed(w as u16, h as u16, &mut self.scratch, 10)
+                }
+            },
         };
         frame.left = left as u16;
         frame.top = top as u16;
@@ -1121,6 +1163,31 @@ mod tests {
         assert_eq!(gif.delays(), vec![10, 100, 10, 10]);
         assert_eq!(gif.delays().iter().map(|&d| d as u64).sum::<u64>(), 130);
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A colored prompt covers a few dozen pixels among hundreds of
+    /// antialiasing shades, and must keep its exact color.
+    #[test]
+    fn small_accents_survive_color_reduction() {
+        let path = tmp_path("accents.gif");
+        let (w, h) = (100usize, 100usize);
+        let mut enc = GifEncoder::create(&path, GifOptions::new(100, 100)).unwrap();
+        let accent = [90, 86, 224, 255];
+        let mut frame = solid_sized([30, 30, 46], w, h);
+        let px = frame.as_chunks_mut::<4>().0;
+        px[..20].fill(accent);
+        for i in 0..600usize {
+            let shade = (i % 200) as u8;
+            px[1000 + i] = [shade, shade / 2 + (i / 200) as u8 * 3, 60, 255];
+        }
+        enc.push_frame(ms(0), &frame).unwrap();
+        assert_eq!(enc.finish().unwrap().palette, PaletteMode::PerFrame);
+        let shown = decode(&path).composite(0);
+        assert_eq!(shown[..4], accent);
+        for (a, b) in frame.iter().zip(&shown) {
+            assert!(a.abs_diff(*b) < 16);
+        }
         std::fs::remove_file(&path).ok();
     }
 

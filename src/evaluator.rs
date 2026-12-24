@@ -423,7 +423,7 @@ impl Engine {
 
         // ---- Spawn the session with a pinned, deterministic environment.
         let argv = shell_argv(&settings.shell);
-        let mut env = terminal_env();
+        let mut env = terminal_env(&argv);
         env.extend(spawn_env);
 
         let mut session = Session::spawn(&argv, &env, cols, rows)
@@ -1469,7 +1469,13 @@ fn set_f32(target: &mut f32, name: &str, v: &str, warn: &dyn Fn(String)) {
 
 /// The deterministic environment recorded shells run in: a plain prompt, no
 /// history file, UTF-8.
-pub(crate) fn terminal_env() -> Vec<(String, String)> {
+pub(crate) fn terminal_env(argv: &[String]) -> Vec<(String, String)> {
+    // VHS's purple prompt, for the shells whose prompt syntax can hide it.
+    let prompt = match argv.first().map(String::as_str) {
+        Some("bash") => r"\[\e[38;2;90;86;224m\]> \[\e[0m\]",
+        Some("zsh") => "%F{#5B56E0}> %f",
+        _ => "> ",
+    };
     // C.UTF-8 is a glibc/musl locale; macOS doesn't ship it, and a locale
     // that fails to resolve falls back to plain C — readline then mangles
     // multibyte input, which surfaced as golden-tape timeouts on macOS CI.
@@ -1480,7 +1486,9 @@ pub(crate) fn terminal_env() -> Vec<(String, String)> {
     };
     vec![
         ("TERM".to_string(), "xterm-256color".to_string()),
-        ("PS1".to_string(), "> ".to_string()),
+        // The renderer draws 24-bit color; programs only use it when told.
+        ("COLORTERM".to_string(), "truecolor".to_string()),
+        ("PS1".to_string(), prompt.to_string()),
         // Deliberately does NOT match the default WaitPattern (`>$`):
         // bash's stock PS2 is "> ", so an unclosed quote would otherwise
         // show a continuation prompt that `Wait` mistakes for "the

@@ -998,6 +998,6 @@ mod tests {
         assert_eq!(cols, (1080.0 / m.cell_w).floor() as usize);
         assert_eq!(rows, (480.0 / m.cell_h).floor() as usize);
         assert!(cols >= 70, "default layout should fit a wide grid");
-        assert!(rows >= 20);
+        assert_eq!(rows, 16, "VHS fits 16 rows by default");
     }
 }

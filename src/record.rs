@@ -112,7 +112,7 @@ async fn capture(
 ) -> io::Result<Vec<SessionEvent>> {
     let login = std::env::var("SHELL").unwrap_or_else(|_| "bash".into());
     let (argv, env) = if !req.command.is_empty() {
-        (req.command.clone(), terminal_env())
+        (req.command.clone(), terminal_env(&req.command))
     } else if req.my_shell {
         (
             vec![login, "-i".into()],
@@ -121,10 +121,9 @@ async fn capture(
     } else {
         let name = login.rsplit('/').next().unwrap_or_default();
         let known = ["bash", "zsh", "fish", "sh"].contains(&name);
-        (
-            shell_argv(if known { name } else { "bash" }),
-            terminal_env(),
-        )
+        let argv = shell_argv(if known { name } else { "bash" });
+        let env = terminal_env(&argv);
+        (argv, env)
     };
 
     let mut session = Session::spawn(&argv, &env, cols, rows)?;

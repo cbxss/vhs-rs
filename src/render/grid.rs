@@ -1,5 +1,6 @@
 //! Cell grid drawing: backgrounds, glyphs, text decorations, and the cursor.
 
+use crate::render::boxes;
 use crate::render::font::{FontSet, Metrics};
 use crate::render::renderer::Canvas;
 use crate::snapshot::{Cell, Color, GridSnapshot};
@@ -167,7 +168,14 @@ pub(crate) fn draw_row(
 
         // Glyph (skip blanks); wide glyphs may spill into their
         // continuation cell but no further.
-        if cell.ch != ' ' && cell.ch != '\0' {
+        let base = if is_cursor { theme.cursor } else { bg };
+        let size = (x1 - x0, y1 - y0);
+        let mut fill = |rx0, ry0, rx1, ry1, coverage| {
+            let color = base.lerp(ink, coverage);
+            fill_rect_clipped(canvas, x0 + rx0, y0 + ry0, x0 + rx1, y0 + ry1, color, clip);
+        };
+        let drawn = cell.width == 1 && boxes::draw(cell.ch, size, line_thickness, &mut fill);
+        if !drawn && cell.ch != ' ' && cell.ch != '\0' {
             let clip_x = if cell.width == 2 {
                 Some((x0, x1))
             } else {

@@ -260,8 +260,12 @@ impl FontSet {
         let lm = font
             .horizontal_line_metrics(self.px)
             .expect("horizontal font must have line metrics");
-        let cell_w = (font.metrics('0', self.px).advance_width + letter_spacing).round();
-        let cell_h = (self.px * line_height).round();
+        // Cell size as in VHS (and xterm.js): whole-pixel advance, and the
+        // font's own ascent and descent, scaled by the line height.
+        let advance = font.metrics('0', self.px).advance_width;
+        let cell_w = (advance.floor() + letter_spacing.round()).max(1.0);
+        let natural_h = lm.ascent.round() + (-lm.descent).round();
+        let cell_h = (natural_h * line_height).floor().max(1.0);
         // Center the font's ascent..descent span within the cell (descent is
         // negative in fontdue).
         let glyph_span = lm.ascent - lm.descent;
@@ -352,14 +356,14 @@ mod tests {
     fn metrics_are_sane() {
         let fonts = FontSet::new(22.0);
         let m = fonts.metrics(1.0, 1.0);
-        assert_eq!(m.cell_h, 22.0);
+        assert_eq!(m.cell_h, 29.0); // JetBrains Mono is 1.32em tall
         assert!(m.cell_w > 8.0 && m.cell_w < 22.0, "cell_w = {}", m.cell_w);
         assert_eq!(m.cell_w.fract(), 0.0, "cell_w must be whole pixels");
         assert!(m.baseline > 0.0 && m.baseline <= m.cell_h + 4.0);
         assert!(m.underline_y > m.strikeout_y);
         // Line height scales the cell.
         let m2 = fonts.metrics(1.5, 1.0);
-        assert_eq!(m2.cell_h, 33.0);
+        assert_eq!(m2.cell_h, 43.0);
     }
 
     #[test]

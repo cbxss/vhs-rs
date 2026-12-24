@@ -17,10 +17,14 @@
 
 ### Changed
 
+- **Text is laid out as in VHS**: rows use the font's natural height instead of being squeezed together, so the default size now fits 16 rows instead of 21. Tapes that need more rows can set `Height`, `Rows` or `LineHeight`.
+- Box-drawing and block characters join up without gaps at any font or line height.
+- The bash and zsh prompts are purple, as in VHS, and programs are told that 24-bit color works (`COLORTERM=truecolor`).
 - Zero-width characters (variation selectors, joiners, combining accents) no longer take up a cell, so lines containing `❤️` or decomposed accents stay aligned. This can change text captures and golden files that contain them.
 - `Set FontFamily` with a font that isn't installed warns and uses the built-in font. It used to be ignored even when the font was installed.
 - Programs that ask the terminal about its cursor, colors or features now get an answer. Before, some waited for a reply or picked colors for a light background.
 - A `Set` that comes after commands is ignored with a warning, as in VHS, instead of rejecting the tape. `Env` and `Set Shell` count wherever they appear.
+- Small colored details, such as a prompt, keep their exact color in GIFs with more than 256 shades. They used to turn grey.
 - `Set LoopOffset` works on recordings with more than 256 colors.
 - `install.sh` verifies the published checksum.
 - npm packages are published with provenance.

@@ -1,6 +1,6 @@
 # vhs-rs
 
-**Run your VHS tapes without Chromium, ttyd or ffmpeg, and fail CI when the output is wrong.**
+**Turn your VHS tapes into tests: fail CI when the terminal shows the wrong thing.**
 
 One binary records or scripts a real terminal, checks what appears on screen, and records
 it as a GIF, screenshot or video. Use `.tape` files, TypeScript, or let an AI
@@ -17,12 +17,12 @@ agent drive.
 
 ## Compared to VHS
 
-vhs-rs runs [VHS](https://github.com/charmbracelet/vhs)'s tape language on its
-own terminal renderer.
+vhs-rs runs [VHS](https://github.com/charmbracelet/vhs)'s tape language and adds
+checks, reports and live control. Compared with VHS 2:
 
 |  | VHS | vhs-rs |
 | --- | --- | --- |
-| Needs installed | Chromium, ttyd, ffmpeg | A shell |
+| Needs installed | ffmpeg | A shell |
 | Fail when the screen is wrong | Compare text output yourself | `Assert /regex/`, exit code 1, screenshot of the failure |
 | Record by hand | Writes a tape to edit and run | Writes the GIF |
 | Machine-readable results | No | JSON report |
@@ -34,8 +34,8 @@ own terminal renderer.
 
 All 108 valid tapes in VHS's repository pass `vhs-rs check`, and so do
 285 of 300 tapes sampled from public GitHub projects; the rest use other tools'
-extensions or refer to missing files. Rendering is
-native, so output looks similar but not pixel-identical. Rendering the
+extensions or refer to missing files. Output
+looks similar to VHS's but is not pixel-identical. Rendering the
 14-second GIF above from its recording takes about a quarter of a second on a
 4-core Linux machine.
 

@@ -1,5 +1,5 @@
 name: vhs-rs terminal tests and GIFs
-description: Install vhs-rs and run .tape files that test terminal apps and record GIFs, without Chromium, ttyd or ffmpeg
+description: Install vhs-rs and run .tape files that test terminal apps and record GIFs
 author: cbxss
 branding:
   icon: terminal

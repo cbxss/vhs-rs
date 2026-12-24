@@ -167,9 +167,9 @@ and hidden spans are cut the same way VHS cuts `Hide`/`Show` sections.
 Two runs of the same tape produce byte-identical `.txt` artifacts — diff them
 and you have a regression test (this repo's own test suite does exactly that,
 see [`tests/golden.rs`](../tests/golden.rs)). vhs-rs makes this hold by pinning
-the shell (`bash --noprofile --norc -i`), the prompts (`PS1="> "`, which the
+the shell (`bash --noprofile --norc -i`), the prompts (`> `, which the
 default `Wait` pattern matches, and `PS2="... "`, which deliberately doesn't —
-a shell stuck on an unclosed quote times out instead of passing), `TERM`, and
+a shell stuck on an unclosed quote times out instead of passing), `TERM`, `COLORTERM`, and
 the locale, and by waiting for the prompt before the first keystroke. It also sets `VHS_RS=1` in the child so
 your scripts can tell they're being recorded.
 
@@ -259,16 +259,14 @@ spawned with its no-config flags).
 
 ## How is this different from VHS?
 
-VHS renders through Chromium, ttyd, and ffmpeg. It also supports integration
-testing using text/golden output. vhs-rs uses a native terminal model and renderer
-and adds explicit assertions, structured reports, and failure artifacts.
-
-vhs-rs keeps the tape language and does the terminal work itself:
+VHS 2 has its own terminal and renderer, and needs ffmpeg for every output
+(versions before 2 also needed Chromium and ttyd). It supports integration testing
+using text/golden output. vhs-rs draws GIFs and PNGs without ffmpeg and adds
+explicit assertions, structured reports, and failure artifacts.
 
 |  | VHS | vhs-rs |
 | --- | --- | --- |
-| runtime deps | Chromium, ttyd, ffmpeg | chosen shell (Bash by default) |
-| `Wait` | polls via JS eval | event-driven, re-checked per output chunk |
+| runtime deps | ffmpeg | chosen shell (Bash by default) |
 | assertions | — | `Assert`, exit code 1 |
 | machine output | prose on stderr | `--json` report |
 | failure artifacts | — | screen dumped as `.txt` + `.png`, always |
