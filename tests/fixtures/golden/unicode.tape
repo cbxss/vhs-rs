@@ -9,11 +9,11 @@ Set TypingSpeed 10ms
 Set WaitTimeout 10s
 
 Type "echo 'wide: 你好世界 | café naïve | → ✓'"
-Enter
+Enter@1s
 Wait
 
 Type "printf '┌─┐\n│x│\n└─┘\n'"
-Enter
+Enter@1s
 Wait
 
 Assert /你好世界/
