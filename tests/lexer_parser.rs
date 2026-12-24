@@ -929,17 +929,10 @@ fn test_validate_grid_size() {
 }
 
 #[test]
-fn test_validate_rejects_mid_tape_geometry_set() {
-    let (_, errors) = parse_tape("Type \"x\"\nSet FontSize 20\n");
-    assert_eq!(errors.len(), 1);
-    assert!(
-        errors[0]
-            .msg
-            .contains("Set FontSize cannot appear after commands have started"),
-        "unexpected message: {}",
-        errors[0].msg
-    );
-    assert_eq!(errors[0].token.line, 2);
+fn test_validate_allows_mid_tape_geometry_set() {
+    // VHS ignores these with a warning; tests/outputs.rs checks that we do.
+    let (_, errors) = parse_tape("Type \"x\"\nSet FontSize 20\nSet Rows 0\n");
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
 }
 
 #[test]

@@ -210,9 +210,11 @@ behave.
 - Strings have no escape sequences. `Type "printf '\n'"` sends a literal
   backslash-n to the shell, which is usually what you want.
 - After the first action command, only `TypingSpeed`, `WaitTimeout`,
-  `WaitPattern`, `PlaybackSpeed`, and `Theme` may be `Set` — the terminal's
-  geometry is fixed once the shell spawns. VHS silently ignores late setting
-  changes; vhs-rs makes them a `check` error.
+  `WaitPattern`, `PlaybackSpeed`, and `Theme` can still be `Set`. Others are
+  ignored with a warning, because the picture's size is fixed by then. `Env`
+  and `Set Shell` are the exception: they apply wherever they appear.
+- Programs can ask the terminal for its cursor position, colors and type, and
+  get the answers xterm.js gives.
 
 ### Fonts
 

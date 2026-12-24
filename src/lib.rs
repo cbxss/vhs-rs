@@ -78,6 +78,7 @@ pub mod repl;
 pub mod replay;
 pub mod report;
 pub mod resolve;
+mod respond;
 pub mod timeline;
 
 use error::ParseError;

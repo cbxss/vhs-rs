@@ -206,8 +206,12 @@ async fn run_inner(
         match cmd.command_type {
             // Silent here: the command loop re-applies every preamble Set
             // (idempotently) and owns the one user-facing warning per line.
-            TokenType::Set if !started => apply_setting(&mut settings, cmd, true),
-            TokenType::Env if !started => {
+            // The shell and its environment count wherever they appear, as in
+            // VHS.
+            TokenType::Set if !started || cmd.options == "Shell" => {
+                apply_setting(&mut settings, cmd, true);
+            }
+            TokenType::Env => {
                 spawn_env.push((cmd.options.clone(), cmd.args.clone()));
             }
             TokenType::Output => {
@@ -232,7 +236,7 @@ async fn run_inner(
                     return ExitKind::Runtime;
                 }
             }
-            TokenType::Set | TokenType::Env | TokenType::Hide | TokenType::Show => {}
+            TokenType::Set => {}
             _ => started = true,
         }
     }
@@ -449,8 +453,9 @@ impl Engine {
         ];
         env.extend(spawn_env);
 
-        let session = Session::spawn(&argv, &env, cols, rows)
+        let mut session = Session::spawn(&argv, &env, cols, rows)
             .map_err(|e| format!("failed to spawn {argv:?}: {e}"))?;
+        session.set_theme(initial_theme.clone());
         report.set_term(cols, rows, settings.shell.clone());
 
         // One owner for artifact bookkeeping: planned golden targets,
@@ -921,16 +926,7 @@ async fn execute(
 
     match cmd.command_type {
         // Handled in the pre-pass.
-        Output | Require => Ok(None),
-        Env => {
-            if commands_started && !quiet {
-                eprintln!(
-                    "vhs-rs: warning: Env after commands started has no effect (line {})",
-                    cmd.token.line
-                );
-            }
-            Ok(None)
-        }
+        Output | Require | Env => Ok(None),
 
         Type => {
             let Resolved::TypeText { speed, text } = res else {
@@ -1180,12 +1176,24 @@ async fn execute(
         }
 
         Set => {
-            // Only runtime-mutable settings reach here (validate() enforces it,
-            // and the pre-pass already applied the preamble ones — reapplying
-            // is idempotent for those).
+            // The canvas is fixed once the terminal exists. VHS ignores these
+            // too, so its tapes rely on it.
+            if commands_started && !crate::parser::is_runtime_setting(&cmd.options) {
+                if !quiet && cmd.options != "Shell" {
+                    eprintln!(
+                        "vhs-rs: warning: Set {} on line {} ignored: it comes after commands; \
+                         move it to the top of the tape",
+                        cmd.options, cmd.token.line
+                    );
+                }
+                return Ok(None);
+            }
+            // The pre-pass already applied the preamble settings; reapplying
+            // is idempotent.
             apply_setting(settings, cmd, quiet);
             if cmd.options == "Theme" {
                 renderer.set_theme(settings.theme.clone());
+                session.set_theme(settings.theme.clone());
                 theme_timeline.push((session.elapsed(), settings.theme.clone()));
             }
             Ok(None)

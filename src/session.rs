@@ -17,8 +17,10 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::pty::{ExitStatus, Pty};
+use crate::respond::{self, Scanner};
 use crate::snapshot::{SessionEvent, SessionEventKind};
 use crate::term::Term;
+use crate::theme::Theme;
 
 /// Boundary-safe incremental UTF-8 decoder (ported from asciinema's
 /// `src/util.rs`). Feeding byte chunks yields valid `String`s, holding back
@@ -78,6 +80,8 @@ pub struct Session {
     events: Vec<SessionEvent>,
     start: Instant,
     decoder: Utf8Decoder,
+    queries: Scanner,
+    theme: Theme,
     exited: bool,
     input_pending: bool,
 }
@@ -103,9 +107,16 @@ impl Session {
             events: Vec::new(),
             start: Instant::now(),
             decoder: Utf8Decoder::new(),
+            queries: Scanner::default(),
+            theme: crate::theme::default_theme(),
             exited: false,
             input_pending: false,
         })
+    }
+
+    /// Sets the colors reported to programs that ask for them.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
     }
 
     /// Consumes everything currently readable from the PTY without blocking.
@@ -255,7 +266,23 @@ impl Session {
             return; // held back mid-sequence; nothing changed yet
         }
 
-        self.term.feed(&text);
+        // Feed up to each query before answering it: a cursor report must
+        // reflect everything printed before the question and nothing after.
+        let mut fed = 0;
+        for (i, ch) in text.char_indices() {
+            let Some(query) = self.queries.push(ch) else {
+                continue;
+            };
+            let end = i + ch.len_utf8();
+            self.term.feed(&text[fed..end]);
+            fed = end;
+            let (cursor, (cols, _)) = (self.term.cursor(), self.term.size());
+            if let Some(reply) = respond::reply(&query, cursor, cols, &self.theme) {
+                // Dropped if the child's input buffer is full or it is gone.
+                let _ = self.pty.try_write(reply.as_bytes());
+            }
+        }
+        self.term.feed(&text[fed..]);
         self.input_pending = false;
         self.push_event(SessionEventKind::Output(text));
     }

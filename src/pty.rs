@@ -140,6 +140,16 @@ impl Pty {
         }
     }
 
+    /// Nonblocking write of as much of `bytes` as fits right now.
+    ///
+    /// # Errors
+    /// `WouldBlock` when the child's input buffer is full; any other write
+    /// error on the master fd.
+    pub fn try_write(&self, bytes: &[u8]) -> io::Result<usize> {
+        let master = self.master.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        unistd::write(master.get_ref(), bytes).map_err(io::Error::from)
+    }
+
     /// Writes all of `bytes` to the child's input, awaiting writability as
     /// needed.
     ///

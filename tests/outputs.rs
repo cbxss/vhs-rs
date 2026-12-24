@@ -109,3 +109,33 @@ fn new_writes_a_working_tape_once() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn late_settings_follow_vhs() {
+    let dir = scratch("late");
+    std::fs::write(
+        dir.join("t.tape"),
+        "Set Rows 9\nSet Columns 50\nSet TypingSpeed 0ms\nHide\nType \"stty size; echo $LATE $0\"\nEnter\nWait\n\
+         Set Rows 20\nEnv LATE yes\nSet Shell sh\nAssert /(?m)^9 50$/\nAssert /(?m)^yes sh$/\n",
+    )
+    .unwrap();
+    let out = vhs_rs(&dir, &["run", "t.tape"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("Set Rows on line 8 ignored"), "{stderr}");
+    assert!(!stderr.contains("Set Shell"), "{stderr}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn programs_can_query_the_terminal() {
+    let dir = scratch("query");
+    let out = run_tape(
+        &dir,
+        "Set Theme \"Dracula\"\nSet TypingSpeed 0ms\n\
+         Type `clear; stty -echo raw; printf 'abc\\033[6n\\033]11;?\\007'; r=$(dd bs=1 count=30 2>/dev/null | tr '\\033\\007' '^!'); stty sane; echo; echo \"$r\"`\n\
+         Enter\nWait+Screen@5s /\\^\\[1;4R\\^\\]11;rgb:1e1e\\/1f1f\\/2929!/\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

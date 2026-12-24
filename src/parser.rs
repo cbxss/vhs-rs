@@ -719,16 +719,9 @@ pub fn validate(commands: &[Command]) -> Vec<ParseError> {
                 }
             }
             TokenType::Set => {
+                // Ignored at run time, with a warning, so nothing to check.
                 if started && !is_runtime_setting(&cmd.options) {
-                    errors.push(ParseError::new(
-                        cmd.token.clone(),
-                        format!(
-                            "Set {} cannot appear after commands have started \
-                             (terminal geometry is fixed once the shell spawns); \
-                             move it to the top of the tape",
-                            cmd.options
-                        ),
-                    ));
+                    continue;
                 }
                 let conflict = match cmd.options.as_str() {
                     "Width" => "Columns",
