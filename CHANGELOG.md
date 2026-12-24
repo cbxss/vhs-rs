@@ -4,6 +4,7 @@
 
 ### Added
 
+- **`vhs-rs record demo.gif`** makes a GIF from using your terminal by hand: no tape needed. Long pauses are shortened, the closing `exit` is cut, and the result is styled. `--save` keeps the recording so `render` can change its theme or speed later.
 - **Emoji, CJK and other scripts render** instead of showing empty boxes. Missing characters come from the fonts installed on the machine, with color emoji where available. A built-in emoji font covers machines without one, such as minimal CI images.
 - `Set FontFamily` uses an installed font.
 - `Set Rows` and `Set Columns` size the terminal exactly.

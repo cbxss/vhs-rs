@@ -38,8 +38,8 @@ pub(crate) enum Query {
 }
 
 impl Scanner {
-    /// Consumes one character; returns a query when it completes one that
-    /// [`reply`] may answer.
+    /// Consumes one character; returns a sequence when it completes one that
+    /// [`reply`] or [`input_modes`] may care about.
     pub(crate) fn push(&mut self, ch: char) -> Option<Query> {
         match (self.state, ch) {
             // CAN and SUB abort any sequence.
@@ -73,7 +73,7 @@ impl Scanner {
             (State::Csi, '@'..='~') => {
                 self.keep(ch);
                 self.state = State::Text;
-                if matches!(ch, 'n' | 'c' | 'p') {
+                if matches!(ch, 'n' | 'c' | 'p' | 'h' | 'l') {
                     return Some(Query::Csi(std::mem::take(&mut self.seq)));
                 }
             }
@@ -87,6 +87,22 @@ impl Scanner {
             self.seq.push(ch);
         }
     }
+}
+
+/// The input-related private modes (`CSI ? … h/l`) a sequence turns on or off.
+pub(crate) fn input_modes(query: &Query) -> Option<(Vec<u16>, bool)> {
+    let Query::Csi(seq) = query else {
+        return None;
+    };
+    let body = seq.strip_prefix('?')?;
+    let (list, on) = match (body.strip_suffix('h'), body.strip_suffix('l')) {
+        (Some(list), _) => (list, true),
+        (_, Some(list)) => (list, false),
+        _ => return None,
+    };
+    let known = [1, 1000, 1002, 1003, 1004, 1006, 1015, 2004];
+    let modes = list.split(';').filter_map(|m| m.parse().ok());
+    Some((modes.filter(|m| known.contains(m)).collect(), on))
 }
 
 /// The terminal's answer, or `None` for anything that isn't a known query.
@@ -167,6 +183,22 @@ mod tests {
         ] {
             assert_eq!(replies(query), [want], "{query:?}");
         }
+    }
+
+    #[test]
+    fn tracks_input_modes() {
+        let mut scanner = Scanner::default();
+        let seen: Vec<_> = "\x1b[?1h\x1b[?1002;1006;25h\x1b[4h\x1b[?2004l"
+            .chars()
+            .filter_map(|ch| scanner.push(ch))
+            .filter_map(|q| input_modes(&q))
+            .collect();
+        let want = [
+            (vec![1], true),
+            (vec![1002, 1006], true),
+            (vec![2004], false),
+        ];
+        assert_eq!(seen, want);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 **Run your VHS tapes without Chromium, ttyd or ffmpeg, and fail CI when the output is wrong.**
 
-One binary scripts a real terminal, checks what appears on screen, and records
+One binary records or scripts a real terminal, checks what appears on screen, and records
 it as a GIF, screenshot or video. Use `.tape` files, TypeScript, or let an AI
 agent drive.
 
@@ -24,6 +24,7 @@ own terminal renderer.
 | --- | --- | --- |
 | Needs installed | Chromium, ttyd, ffmpeg | A shell |
 | Fail when the screen is wrong | Compare text output yourself | `Assert /regex/`, exit code 1, screenshot of the failure |
+| Record by hand | Writes a tape to edit and run | Writes the GIF |
 | Machine-readable results | No | JSON report |
 | Change theme or speed later | Run the tape again | Re-render the recording |
 | Live control | No | TypeScript, JSON REPL, MCP |
@@ -31,7 +32,9 @@ own terminal renderer.
 | MP4, WebM | Yes | Yes, with ffmpeg installed |
 | Windows | Yes | No |
 
-All 108 valid tapes in VHS's repository pass `vhs-rs check`. Rendering is
+All 108 valid tapes in VHS's repository pass `vhs-rs check`, and so do
+285 of 300 tapes sampled from public GitHub projects; the rest use other tools'
+extensions or refer to missing files. Rendering is
 native, so output looks similar but not pixel-identical. Rendering the
 14-second GIF above from its recording takes about a quarter of a second on a
 4-core Linux machine.
@@ -59,6 +62,22 @@ Native Windows isn't supported; use WSL.
 
 ## Try it
 
+### Record by hand
+
+```sh
+vhs-rs record demo.gif
+```
+
+Use the terminal as usual, then type `exit`. You get a styled GIF with long
+pauses shortened. Your commands run once, as you type them. Add `--columns` and
+`--rows` for another size, `--theme`, `--my-shell` to keep your own prompt and
+aliases, or `-- htop` to record one program.
+
+A GIF shows whatever was on screen, so watch for tokens and private paths.
+
+### Script it
+
+A tape can be re-run whenever your program changes, and can test it too.
 `vhs-rs new demo.tape` writes a starter tape. Or save this one, which computes a
 value, checks the result, and produces a GIF and screenshot:
 

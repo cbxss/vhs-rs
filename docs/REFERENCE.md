@@ -88,6 +88,25 @@ out. Long sessions keep the in-memory event log, so the intended long-running
 workflow is `vhs-rs repl --record session.jsonl` followed by `vhs-rs render`;
 bounded retention is a future extension, not part of protocol v1.
 
+### Record by hand
+
+`vhs-rs record [demo.gif]` opens a plain shell of the same kind as yours and
+writes the file when it exits. Any `render` format works.
+
+| option | default | |
+| --- | --- | --- |
+| `--columns`, `--rows` | 80, 24 | size, at most your window's |
+| `--theme` | Catppuccin Mocha | |
+| `--idle-limit` | 2s | shorten longer pauses to this |
+| `--my-shell` | off | your own shell setup, prompt and aliases |
+| `--save x.jsonl` | off | keep the recording for `render` |
+| `-- program args` | | record this instead of a shell |
+
+The size is fixed for the whole recording; resizing your window doesn't change
+it. Keystrokes are not stored, so a hidden password prompt stays hidden. A saved
+recording holds everything that was on screen, even if it was cleared later, and
+is readable only by you. Check it before sharing.
+
 ### MCP server
 
 `vhs-rs mcp` speaks the Model Context Protocol over stdio and manages one

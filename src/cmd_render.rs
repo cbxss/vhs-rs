@@ -48,20 +48,20 @@ pub struct RenderRequest {
 }
 
 /// A loaded timeline, normalized across input formats.
-struct Loaded {
-    cols: usize,
-    rows: usize,
-    render: RenderOptions,
-    theme: Theme,
-    theme_timeline: Vec<(Duration, Theme)>,
-    cursor_blink: bool,
-    max_fps: f64,
-    playback_speed: f64,
-    loop_offset: Option<f64>,
-    shell: Option<String>,
-    events: Vec<SessionEvent>,
+pub(crate) struct Loaded {
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) render: RenderOptions,
+    pub(crate) theme: Theme,
+    pub(crate) theme_timeline: Vec<(Duration, Theme)>,
+    pub(crate) cursor_blink: bool,
+    pub(crate) max_fps: f64,
+    pub(crate) playback_speed: f64,
+    pub(crate) loop_offset: Option<f64>,
+    pub(crate) shell: Option<String>,
+    pub(crate) events: Vec<SessionEvent>,
     /// Non-fatal reader notes (truncated line, skipped codes).
-    warning_list: Vec<String>,
+    pub(crate) warning_list: Vec<String>,
 }
 
 /// Runs the render; returns the process exit code (0 success, 2 bad
@@ -73,16 +73,9 @@ pub fn render(req: &RenderRequest) -> i32 {
         return ExitKind::Parse as i32;
     }
     for out in &req.outputs {
-        if !matches!(
-            extension(out),
-            ".gif" | ".mp4" | ".webm" | "/" | ".png" | ".txt" | ".cast"
-        ) {
-            eprintln!("vhs-rs: unsupported render output {out}: expected one of {OUTPUT_FORMATS}");
-            return ExitKind::Parse as i32;
-        }
-        if let Err(msg) = crate::evaluator::require_ffmpeg(extension(out)) {
+        if let Err((kind, msg)) = check_output(out) {
             eprintln!("vhs-rs: {msg}");
-            return ExitKind::Runtime as i32;
+            return kind as i32;
         }
     }
     let theme_override = match &req.theme {
@@ -136,6 +129,30 @@ pub fn render(req: &RenderRequest) -> i32 {
         events = timeline::cap_idle(&events, limit);
     }
 
+    write_outputs(&loaded, &events, &req.outputs, req.quiet) as i32
+}
+
+/// Rejects unknown formats, and video when ffmpeg is missing.
+pub(crate) fn check_output(out: &str) -> Result<(), (ExitKind, String)> {
+    if !matches!(
+        extension(out),
+        ".gif" | ".mp4" | ".webm" | "/" | ".png" | ".txt" | ".cast"
+    ) {
+        return Err((
+            ExitKind::Parse,
+            format!("unsupported output {out}: expected one of {OUTPUT_FORMATS}"),
+        ));
+    }
+    crate::evaluator::require_ffmpeg(extension(out)).map_err(|msg| (ExitKind::Runtime, msg))
+}
+
+/// Encodes already retimed `events` to every output.
+pub(crate) fn write_outputs(
+    loaded: &Loaded,
+    events: &[SessionEvent],
+    outputs: &[String],
+    quiet: bool,
+) -> ExitKind {
     let mut renderer = Renderer::for_grid(
         loaded.render.clone(),
         loaded.theme.clone(),
@@ -144,7 +161,7 @@ pub fn render(req: &RenderRequest) -> i32 {
     );
 
     if let Some(name) = renderer.missing_font_family()
-        && !req.quiet
+        && !quiet
     {
         eprintln!(
             "vhs-rs: warning: font {name:?} is not installed; using the built-in JetBrains Mono"
@@ -152,7 +169,7 @@ pub fn render(req: &RenderRequest) -> i32 {
     }
 
     let mut exit = ExitKind::Success;
-    for out in &req.outputs {
+    for out in outputs {
         let path = Path::new(out);
         let result = match extension(out) {
             ext @ (".gif" | ".mp4" | ".webm" | "/") => {
@@ -166,18 +183,18 @@ pub fn render(req: &RenderRequest) -> i32 {
                 };
                 let size = (loaded.cols, loaded.rows);
                 if ext == ".gif" {
-                    replay::encode_gif(path, &spec, &mut renderer, &events, size)
+                    replay::encode_gif(path, &spec, &mut renderer, events, size)
                 } else {
-                    replay::encode_video(out, &spec, &mut renderer, &events, size)
+                    replay::encode_video(out, &spec, &mut renderer, events, size)
                 }
             }
             ".png" => {
-                let term = final_screen(&events, loaded.cols, loaded.rows);
+                let term = final_screen(events, loaded.cols, loaded.rows);
                 renderer.set_theme(loaded.final_theme());
                 png::write_png(path, renderer.render(&term.snapshot()))
             }
             ".txt" => {
-                let term = final_screen(&events, loaded.cols, loaded.rows);
+                let term = final_screen(events, loaded.cols, loaded.rows);
                 txt::write_capture(path, &term.text())
             }
             ".cast" => cast::write_cast(
@@ -189,13 +206,13 @@ pub fn render(req: &RenderRequest) -> i32 {
                     title: None,
                     env: vec![("TERM".into(), "xterm-256color".into())],
                 },
-                &events,
+                events,
             ),
             _ => unreachable!("outputs validated above"),
         };
         match result {
             Ok(()) => {
-                if !req.quiet {
+                if !quiet {
                     eprintln!("  wrote {out}");
                 }
             }
@@ -206,7 +223,7 @@ pub fn render(req: &RenderRequest) -> i32 {
         }
     }
 
-    exit as i32
+    exit
 }
 
 impl Loaded {
@@ -240,7 +257,7 @@ fn extension(path: &str) -> &str {
     path.rfind('.').map_or("", |i| &path[i..])
 }
 
-fn parse_theme(spec: &str) -> Option<Theme> {
+pub(crate) fn parse_theme(spec: &str) -> Option<Theme> {
     if spec.trim_start().starts_with('{') {
         theme::from_json(spec).ok()
     } else {

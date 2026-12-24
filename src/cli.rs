@@ -56,6 +56,10 @@ enum Cmd {
     #[command(after_help = EXIT_CODES_HELP)]
     Render(RenderArgs),
 
+    /// Record a GIF by using a terminal by hand
+    #[command(after_help = EXIT_CODES_HELP)]
+    Record(RecordArgs),
+
     /// Write a commented starter tape
     New(NewArgs),
 
@@ -66,6 +70,43 @@ enum Cmd {
     /// Drive a persistent PTY with one tape-language line at a time
     #[command(after_help = EXIT_CODES_HELP)]
     Repl(ReplArgs),
+}
+
+#[derive(Args)]
+struct RecordArgs {
+    /// File to write; the extension picks the format (.gif, .mp4, .webm, .cast,
+    /// ...). An existing file is replaced. Video needs ffmpeg
+    #[arg(default_value = "demo.gif")]
+    output: String,
+
+    /// Width in characters (at most your window's)
+    #[arg(long, default_value_t = 80)]
+    columns: usize,
+
+    /// Height in lines (at most your window's)
+    #[arg(long, default_value_t = 24)]
+    rows: usize,
+
+    /// Colors: builtin theme name or inline JSON
+    #[arg(long, default_value = "Catppuccin Mocha")]
+    theme: String,
+
+    /// Shorten pauses longer than this
+    #[arg(long, value_parser = parse_timeout, value_name = "DURATION", default_value = "2s")]
+    idle_limit: Duration,
+
+    /// Use your own shell setup and prompt instead of a plain one
+    #[arg(long)]
+    my_shell: bool,
+
+    /// Also keep the recording as a .jsonl, to restyle later with `render`.
+    /// It holds everything that was on screen, so check it before sharing
+    #[arg(long, value_name = "PATH")]
+    save: Option<String>,
+
+    /// Record this program instead of a shell: `vhs-rs record -- htop`
+    #[arg(last = true)]
+    command: Vec<String>,
 }
 
 #[derive(Args)]
@@ -187,6 +228,16 @@ pub fn main() -> i32 {
     match cli.command {
         Some(Cmd::Run(args)) => run(args),
         Some(Cmd::Check(args)) => check(args),
+        Some(Cmd::Record(args)) => crate::record::record(&crate::record::RecordRequest {
+            output: args.output,
+            columns: args.columns,
+            rows: args.rows,
+            theme: args.theme,
+            idle_limit: args.idle_limit,
+            my_shell: args.my_shell,
+            save: args.save,
+            command: args.command,
+        }),
         Some(Cmd::New(args)) => new_tape(&args.path),
         Some(Cmd::Mcp) => crate::repl::mcp::serve(),
         Some(Cmd::Render(args)) => crate::cmd_render::render(&crate::cmd_render::RenderRequest {

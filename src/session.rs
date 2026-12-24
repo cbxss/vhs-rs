@@ -13,6 +13,7 @@
 //!
 //! Because all reads happen on the evaluator's task there are no locks.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,7 @@ pub struct Session {
     start: Instant,
     decoder: Utf8Decoder,
     queries: Scanner,
+    input_modes: BTreeSet<u16>,
     theme: Theme,
     exited: bool,
     input_pending: bool,
@@ -108,6 +110,7 @@ impl Session {
             start: Instant::now(),
             decoder: Utf8Decoder::new(),
             queries: Scanner::default(),
+            input_modes: BTreeSet::new(),
             theme: crate::theme::default_theme(),
             exited: false,
             input_pending: false,
@@ -193,6 +196,22 @@ impl Session {
         self.pty.write_all(bytes).await
     }
 
+    /// Passes a person's keystrokes to the child. Unlike [`write`](Self::write)
+    /// this doesn't read output first, so it can't get stuck behind a program
+    /// that never stops printing.
+    ///
+    /// # Errors
+    /// Returns any write error on the PTY master.
+    pub(crate) async fn write_input(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.pty.write_all(bytes).await
+    }
+
+    /// The private modes the child has enabled that change what a terminal
+    /// sends it: cursor keys, mouse, focus and bracketed paste.
+    pub(crate) const fn input_modes(&self) -> &BTreeSet<u16> {
+        &self.input_modes
+    }
+
     pub(crate) fn input_pending(&self) -> bool {
         self.input_pending
     }
@@ -273,6 +292,16 @@ impl Session {
             let Some(query) = self.queries.push(ch) else {
                 continue;
             };
+            if let Some((modes, on)) = respond::input_modes(&query) {
+                for mode in modes {
+                    if on {
+                        self.input_modes.insert(mode);
+                    } else {
+                        self.input_modes.remove(&mode);
+                    }
+                }
+                continue;
+            }
             let end = i + ch.len_utf8();
             self.term.feed(&text[fed..end]);
             fed = end;

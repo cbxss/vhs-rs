@@ -423,34 +423,7 @@ impl Engine {
 
         // ---- Spawn the session with a pinned, deterministic environment.
         let argv = shell_argv(&settings.shell);
-        // C.UTF-8 is a glibc/musl locale; macOS doesn't ship it, and a locale
-        // that fails to resolve falls back to plain C — readline then mangles
-        // multibyte input, which surfaced as golden-tape timeouts on macOS CI.
-        let locale = if cfg!(target_os = "macos") {
-            "en_US.UTF-8"
-        } else {
-            "C.UTF-8"
-        };
-        let mut env = vec![
-            ("TERM".to_string(), "xterm-256color".to_string()),
-            ("PS1".to_string(), "> ".to_string()),
-            // Deliberately does NOT match the default WaitPattern (`>$`):
-            // bash's stock PS2 is "> ", so an unclosed quote would otherwise
-            // show a continuation prompt that `Wait` mistakes for "the
-            // prompt is back".
-            ("PS2".to_string(), "... ".to_string()),
-            ("PROMPT_COMMAND".to_string(), String::new()),
-            ("HISTFILE".to_string(), String::new()),
-            ("LANG".to_string(), locale.to_string()),
-            ("LC_ALL".to_string(), locale.to_string()),
-            // macOS bash 3.2 otherwise opens every interactive session with
-            // the "default shell is now zsh" banner, polluting the screen.
-            (
-                "BASH_SILENCE_DEPRECATION_WARNING".to_string(),
-                "1".to_string(),
-            ),
-            ("VHS_RS".to_string(), "1".to_string()),
-        ];
+        let mut env = terminal_env();
         env.extend(spawn_env);
 
         let mut session = Session::spawn(&argv, &env, cols, rows)
@@ -1494,7 +1467,40 @@ fn set_f32(target: &mut f32, name: &str, v: &str, warn: &dyn Fn(String)) {
     }
 }
 
-fn shell_argv(shell: &str) -> Vec<String> {
+/// The deterministic environment recorded shells run in: a plain prompt, no
+/// history file, UTF-8.
+pub(crate) fn terminal_env() -> Vec<(String, String)> {
+    // C.UTF-8 is a glibc/musl locale; macOS doesn't ship it, and a locale
+    // that fails to resolve falls back to plain C — readline then mangles
+    // multibyte input, which surfaced as golden-tape timeouts on macOS CI.
+    let locale = if cfg!(target_os = "macos") {
+        "en_US.UTF-8"
+    } else {
+        "C.UTF-8"
+    };
+    vec![
+        ("TERM".to_string(), "xterm-256color".to_string()),
+        ("PS1".to_string(), "> ".to_string()),
+        // Deliberately does NOT match the default WaitPattern (`>$`):
+        // bash's stock PS2 is "> ", so an unclosed quote would otherwise
+        // show a continuation prompt that `Wait` mistakes for "the
+        // prompt is back".
+        ("PS2".to_string(), "... ".to_string()),
+        ("PROMPT_COMMAND".to_string(), String::new()),
+        ("HISTFILE".to_string(), String::new()),
+        ("LANG".to_string(), locale.to_string()),
+        ("LC_ALL".to_string(), locale.to_string()),
+        // macOS bash 3.2 otherwise opens every interactive session with
+        // the "default shell is now zsh" banner, polluting the screen.
+        (
+            "BASH_SILENCE_DEPRECATION_WARNING".to_string(),
+            "1".to_string(),
+        ),
+        ("VHS_RS".to_string(), "1".to_string()),
+    ]
+}
+
+pub(crate) fn shell_argv(shell: &str) -> Vec<String> {
     match shell {
         "bash" => vec![
             "bash".into(),
