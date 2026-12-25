@@ -1,20 +1,28 @@
 class VhsRs < Formula
-  desc "Script, test, and record terminals without a browser or ffmpeg"
+  desc "Script, test, and record terminals from .tape files"
   homepage "https://github.com/cbxss/vhs-rs"
-  version "0.3.2"
+  version "0.4.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/cbxss/vhs-rs/releases/download/v0.3.2/vhs-rs-aarch64-apple-darwin.tar.gz"
-      sha256 "03baae3f4f8b6740d91f612b8eb98165940cc2e539ac0ecbda704dc9a8fadf1c"
+      url "https://github.com/cbxss/vhs-rs/releases/download/v0.4.0/vhs-rs-aarch64-apple-darwin.tar.gz"
+      sha256 "6e3cf37e0c20274c7a66d9ec71d60bb10c66cdbe81a1cb470d7a8eec3be3d5d2"
+    end
+    on_intel do
+      url "https://github.com/cbxss/vhs-rs/releases/download/v0.4.0/vhs-rs-x86_64-apple-darwin.tar.gz"
+      sha256 "11157735c3478997a5c193eef1bbbff9f89abeffe56735443aa907011212b118"
     end
   end
 
   on_linux do
+    on_arm do
+      url "https://github.com/cbxss/vhs-rs/releases/download/v0.4.0/vhs-rs-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "766e9cf2941d06cd2443eae07ca1d5865632a7064a54c67eb0057183893bcab1"
+    end
     on_intel do
-      url "https://github.com/cbxss/vhs-rs/releases/download/v0.3.2/vhs-rs-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "8310c2102e2b611cd5b6c6f7b4b9f2da57b111cf05fe342e43115ec14dac4bcf"
+      url "https://github.com/cbxss/vhs-rs/releases/download/v0.4.0/vhs-rs-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "9538edb6573d616d377562607326a514dd2409bee2e5b9dd40cd7a497382c219"
     end
   end
 
