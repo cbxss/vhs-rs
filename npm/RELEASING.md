@@ -146,7 +146,8 @@ Try a workflow change with a prerelease first: version `0.4.0-rc.1`, tag
 `v0.4.0-rc.1`. npm publishes it as `next` and GitHub marks it a prerelease, so
 nobody gets it by default.
 
-After a release, update the Homebrew formula and commit it:
+The release workflow then points the Homebrew formula on `main` at the new
+release. If that job fails, update it by hand and commit it:
 
 ```sh
 node npm/scripts/formula.mjs v0.4.0 > Formula/vhs-rs.rb

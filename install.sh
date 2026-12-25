@@ -5,7 +5,7 @@
 #
 # Downloads the latest release binary for your platform and installs it to
 # ~/.local/bin (override with VHS_RS_INSTALL_DIR). Set VHS_RS_VERSION (e.g.
-# v0.1.2) to pin a release and skip the GitHub API lookup entirely.
+# v0.4.0) to pin a release.
 set -eu
 
 REPO="cbxss/vhs-rs"
@@ -24,21 +24,19 @@ case "$os/$arch" in
   *) die "no prebuilt binary for $os/$arch yet — build from source: cargo install --locked vhs-rs" ;;
 esac
 
-# Resolve the release tag. Fetch to a variable BEFORE grepping: in a
-# `curl | grep -m1 | cut` pipeline the exit status is cut's, so a failed API
-# call (offline, or the unauthenticated 60/hr rate limit) sailed past the
-# `|| die`, left $tag empty, and produced a baffling `download//` 404 — and
-# grep's early exit made curl print a spurious "(23) Failure writing output"
-# even on success.
+# Resolve the release tag from where the "latest" page redirects. The GitHub API
+# would allow only 60 lookups an hour per address, which shared CI machines use up.
 if [ -n "${VHS_RS_VERSION:-}" ]; then
   tag="$VHS_RS_VERSION"
 else
-  api="https://api.github.com/repos/$REPO/releases/latest"
-  json=$(curl -fsSL "$api") ||
-    die "could not query $api — offline, or rate-limited by the GitHub API?
-  Retry later, or pin a release: VHS_RS_VERSION=v0.1.2 sh install.sh"
-  tag=$(printf '%s\n' "$json" | grep -m1 '"tag_name"' | cut -d'"' -f4)
-  [ -n "$tag" ] || die "could not parse a release tag out of $api"
+  latest="https://github.com/$REPO/releases/latest"
+  url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$latest") ||
+    die "could not open $latest — offline?
+  Retry later, or pin a release: VHS_RS_VERSION=v0.4.0 sh install.sh"
+  case "$url" in
+    */releases/tag/v*) tag=${url##*/} ;;
+    *) die "could not find the latest release at $latest" ;;
+  esac
 fi
 
 asset="vhs-rs-$target.tar.gz"
