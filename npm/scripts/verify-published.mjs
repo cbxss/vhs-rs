@@ -66,22 +66,33 @@ try {
     installedBinary,
   ]);
 
-  const consumer = join(scratch, "consumer");
-  await mkdir(consumer);
-  await run(
-    "npm",
-    [
-      "install",
-      `@cbxss/vhs-rs@${version}`,
-      "--ignore-scripts",
-      "--include=optional",
-      "--no-audit",
-      "--no-fund",
-      "--cache",
-      join(scratch, "npm-cache"),
-    ],
-    { cwd: consumer },
-  );
+  // npm skips an optional package its registry cache doesn't list yet, which
+  // can take minutes after publishing. Start over until the binary arrives.
+  let consumer;
+  for (let attempt = 1; ; attempt++) {
+    consumer = join(scratch, `consumer-${attempt}`);
+    await mkdir(consumer);
+    await run(
+      "npm",
+      [
+        "install",
+        `@cbxss/vhs-rs@${version}`,
+        "--ignore-scripts",
+        "--include=optional",
+        "--no-audit",
+        "--no-fund",
+        "--cache",
+        join(scratch, `npm-cache-${attempt}`),
+      ],
+      { cwd: consumer },
+    );
+    const installed = await readdir(join(consumer, "node_modules/@cbxss"));
+    if (installed.includes(`vhs-rs-${platform}`)) break;
+    if (attempt === 20)
+      throw new Error(`npm still does not install vhs-rs-${platform}`);
+    console.log(`npm does not list vhs-rs-${platform} yet; retrying`);
+    await new Promise((resolve) => setTimeout(resolve, 30000));
+  }
   const binaryModule = await import(
     pathToFileURL(join(consumer, "node_modules/@cbxss/vhs-rs/dist/binary.js"))
   );
