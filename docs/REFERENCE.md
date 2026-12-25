@@ -120,7 +120,7 @@ terminal, opened on first use (100x30, bash) and closed with the connection.
 | `terminal_wait` | wait for a `pattern`, or for the prompt |
 | `terminal_screen` | screen text and cursor |
 | `terminal_screenshot` | PNG image, also saved to `path` if given |
-| `terminal_record` | save the session to `path` (`.gif`, `.cast`, ...) on close |
+| `terminal_record` | record a styled demo to `path` (`.gif`, `.cast`, ...), written on close, with pauses over 2s shortened; call it first so typing shows at a natural speed |
 | `terminal_close` | end the session and write recordings |
 | `tape_run` | run a whole tape separately and return its JSON report |
 

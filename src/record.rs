@@ -33,6 +33,8 @@ use crate::timeline::{self, TIMELINE_VERSION, TimelineHeader, TimelineWriter};
 const FRAME: Duration = Duration::from_millis(16);
 /// How long the last screen stays up before the GIF loops.
 const END_HOLD: Duration = Duration::from_secs(2);
+/// Default for the longest pause kept.
+pub(crate) const IDLE_LIMIT: Duration = Duration::from_secs(2);
 const MIN_SIZE: (usize, usize) = (20, 5);
 
 /// Everything `vhs-rs record` was asked to do (mirrors the CLI flags).
@@ -281,7 +283,7 @@ fn save(path: &str, header: &TimelineHeader, events: &[SessionEvent]) -> io::Res
     writer.sync(events)
 }
 
-fn style(theme: &Theme) -> RenderOptions {
+pub(crate) fn style(theme: &Theme) -> RenderOptions {
     let Rgb(r, g, b) = theme.background;
     let dark = u32::from(r) + u32::from(g) + u32::from(b) < 384;
     let far = if dark {
@@ -301,7 +303,11 @@ fn style(theme: &Theme) -> RenderOptions {
 }
 
 /// Drops everything from `end` on, shortens pauses, and holds the last screen.
-fn trim(events: &[SessionEvent], end: Option<Duration>, idle: Duration) -> Vec<SessionEvent> {
+pub(crate) fn trim(
+    events: &[SessionEvent],
+    end: Option<Duration>,
+    idle: Duration,
+) -> Vec<SessionEvent> {
     let kept: Vec<_> = events
         .iter()
         .filter(|e| e.kind != SessionEventKind::Exit && end.is_none_or(|end| e.time < end))

@@ -1,6 +1,6 @@
 # @cbxss/vhs-rs
 
-Script, test, and record real terminals from TypeScript with a bundled binary.
+Record, script and test real terminals from TypeScript with a bundled binary.
 Needs Node 22+, Linux or macOS (x64 or ARM64), and a shell (bash by default). No
 Cargo, global installation, install scripts, server, or daemon. Native Windows
 is not supported.

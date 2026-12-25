@@ -16,8 +16,9 @@ and read or photograph the screen. Use it for interactive programs (editors, TUI
 REPLs) that plain shell execution can't handle, and to check how a program looks. A terminal \
 opens on first use. Prefer terminal_wait with a pattern over guessing delays. Patterns are Rust \
 regexes matched against visible text, including the echoed command itself, so anchor them: \
-(?m)^done$. To save a GIF of a session call terminal_record before terminal_close, or write a \
-tape and use tape_run.";
+(?m)^done$. To record a demo GIF call terminal_record first, then work \
+at your own pace: long pauses are cut and typing is shown at a natural speed. To capture a \
+demo that can be re-run later, write a tape and use tape_run.";
 
 static REQUEST: ReplRequest = ReplRequest {
     json_input: true,
@@ -26,6 +27,9 @@ static REQUEST: ReplRequest = ReplRequest {
     timeout: None,
     record: None,
 };
+
+/// Longest time spent showing one piece of text being typed in a recording.
+const TYPING_MS: usize = 3000;
 
 type State = ReplState<'static>;
 
@@ -235,7 +239,7 @@ fn tools() -> Value {
         ),
         tool(
             "terminal_record",
-            "Save the whole session, from its start, to a file. It is written by terminal_close.",
+            "Record the session, from its start, as a styled demo; pauses over 2 seconds are shortened. Call it before typing so that typing is shown at a natural speed. Written by terminal_close; look at the result before sharing it.",
             json!({"path": {"type": "string", "description": ".gif, .cast (asciinema), or .mp4/.webm (need ffmpeg)"}}),
             &["path"],
         ),
@@ -293,6 +297,10 @@ async fn call(terminal: &mut Option<State>, name: &str, mut args: Value) -> Opti
                 "terminal_type" => {
                     let submit = args["submit"].as_bool().unwrap_or(false);
                     args.as_object_mut().map(|a| a.remove("submit"));
+                    if !state.outputs.is_empty() {
+                        let chars = args["text"].as_str().map_or(0, |t| t.chars().count());
+                        args["speed_ms"] = (TYPING_MS / chars.max(1)).min(40).into();
+                    }
                     let mut ops = vec![("type", args)];
                     if submit {
                         ops.push(("press", json!({"key": "Enter"})));
@@ -321,6 +329,7 @@ async fn open(terminal: &mut Option<State>, args: Value) -> Result<&mut State, R
         settings.extend(args);
     }
     let mut state = State::new(&REQUEST);
+    state.polish = true;
     run(&mut state, "configure", json!({"settings": settings})).await?;
     // Spawns the shell and waits for its prompt.
     run(&mut state, "screen", json!({})).await?;

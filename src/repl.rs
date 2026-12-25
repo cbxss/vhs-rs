@@ -70,6 +70,8 @@ struct ReplState<'a> {
     strict: bool,
     quiet: bool,
     record: Option<&'a str>,
+    /// See `EngineSpec::polish`.
+    polish: bool,
     exit: ExitKind,
     final_forensics_written: bool,
 }
@@ -86,6 +88,7 @@ impl<'a> ReplState<'a> {
             strict: req.strict,
             quiet: req.quiet,
             record: req.record.as_deref(),
+            polish: false,
             exit: ExitKind::Success,
             final_forensics_written: false,
         }
@@ -482,6 +485,7 @@ async fn ensure_engine(state: &mut ReplState<'_>, out: &mut impl Write) -> Resul
         spawn_env: std::mem::take(&mut state.spawn_env),
         outputs: &state.outputs,
         record: state.record,
+        polish: state.polish,
         quiet: state.quiet,
     };
     let mut engine = Engine::spawn(spec, &mut state.report).map_err(StepFailure::runtime)?;

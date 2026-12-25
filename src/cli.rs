@@ -28,7 +28,7 @@ Exit codes:
 #[command(
     name = "vhs-rs",
     version,
-    about = "Script, test, and record your terminal — screenshots, GIFs, replay, no browser",
+    about = "Record, script and test your terminal: GIFs, screenshots and video",
     after_help = EXIT_CODES_HELP,
     args_conflicts_with_subcommands = true
 )]

@@ -4,7 +4,7 @@ version = "0.4.0"
 edition = "2024"
 # Floor set by let-chains (1.88); edition 2024 alone would imply 1.85.
 rust-version = "1.88"
-description = "Script, test, and record real terminals: screenshots, GIFs, replay, and terminal automation without a browser"
+description = "Record your terminal as a GIF, screenshot or video: by hand, from VHS tapes, or by an AI agent"
 license = "MIT"
 repository = "https://github.com/cbxss/vhs-rs"
 readme = "README.md"

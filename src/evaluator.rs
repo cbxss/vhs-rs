@@ -247,6 +247,7 @@ async fn run_inner(
         spawn_env,
         outputs: &outputs,
         record,
+        polish: false,
         quiet,
     };
     let mut engine = match Engine::spawn(spec, report) {
@@ -352,6 +353,7 @@ pub(crate) struct Engine {
     renderer: Renderer,
     /// Theme at spawn time (GIF replays start here).
     initial_theme: Theme,
+    polish: bool,
     argv: Vec<String>,
     /// Whether the shell exists on the PATH it was started with.
     shell_found: bool,
@@ -371,6 +373,8 @@ pub(crate) struct EngineSpec<'a> {
     pub(crate) spawn_env: Vec<(String, String)>,
     pub(crate) outputs: &'a [(String, String)],
     pub(crate) record: Option<&'a str>,
+    /// Style recordings and shorten their pauses, like `vhs-rs record`.
+    pub(crate) polish: bool,
     pub(crate) quiet: bool,
 }
 
@@ -386,6 +390,7 @@ impl Engine {
             spawn_env,
             outputs,
             record,
+            polish,
             quiet,
         } = spec;
         let initial_theme = settings.theme.clone();
@@ -453,6 +458,7 @@ impl Engine {
             settings,
             renderer,
             initial_theme,
+            polish,
             argv,
             shell_found,
             cols,
@@ -600,6 +606,21 @@ impl Engine {
         // The shutdown drain + Exit event are the timeline's final lines.
         self.recorder.sync_events(&self.session);
 
+        // Hide→Show wall time is cut, not frozen: without this the pre-Hide
+        // frame inherits the whole hidden span as its delay (VHS cuts hidden
+        // sections; so do we).
+        let mut events = crate::timeline::collapse_hidden(self.session.events());
+        if self.polish {
+            let theme = &self.settings.theme;
+            events = crate::record::trim(&events, None, crate::record::IDLE_LIMIT);
+            self.renderer = Renderer::for_grid(
+                crate::record::style(theme),
+                theme.clone(),
+                self.cols,
+                self.rows,
+            );
+        }
+
         for (ext, path) in outputs {
             let result = match ext.as_str() {
                 // Already streamed while the run happened; the recorder
@@ -622,10 +643,6 @@ impl Engine {
                         initial_theme: self.initial_theme.clone(),
                         theme_timeline: self.theme_timeline.clone(),
                     };
-                    // Hide→Show wall time is cut, not frozen: without this
-                    // the pre-Hide frame inherits the whole hidden span as
-                    // its delay (VHS cuts hidden sections; so do we).
-                    let events = crate::timeline::collapse_hidden(self.session.events());
                     let size = (self.cols, self.rows);
                     let renderer = &mut self.renderer;
                     let result = if ext == ".gif" {
@@ -652,7 +669,11 @@ impl Engine {
                         title: None,
                         env: vec![("TERM".into(), "xterm-256color".into())],
                     },
-                    self.session.events(),
+                    if self.polish {
+                        &events
+                    } else {
+                        self.session.events()
+                    },
                 )
                 .map(|_| ArtifactKind::Cast),
                 other => {

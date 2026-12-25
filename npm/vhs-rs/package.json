@@ -1,7 +1,7 @@
 {
   "name": "@cbxss/vhs-rs",
   "version": "0.4.0",
-  "description": "Script, test, and record real terminals. Screenshots, GIFs, replay, and TypeScript control.",
+  "description": "Record your terminal as a GIF, screenshot or video: by hand, from VHS tapes or TypeScript, or by an AI agent.",
   "type": "module",
   "exports": {
     ".": {

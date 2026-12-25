@@ -143,6 +143,39 @@ fn live_session() {
 }
 
 #[test]
+fn recordings_cut_pauses_and_show_typing() {
+    let dir = scratch("polish");
+    let mut c = Client::start(&dir);
+    c.ok("terminal_record", json!({"path": "demo.cast"}));
+    c.ok(
+        "terminal_type",
+        json!({"text": "echo first", "submit": true}),
+    );
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    c.ok(
+        "terminal_type",
+        json!({"text": "echo second", "submit": true}),
+    );
+    c.ok("terminal_close", json!({}));
+
+    let cast = std::fs::read_to_string(dir.join("demo.cast")).unwrap();
+    let events: Vec<Value> = cast
+        .lines()
+        .skip(1)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let gaps: Vec<f64> = events.iter().map(|e| e[0].as_f64().unwrap()).collect();
+    assert!(gaps.iter().all(|&gap| gap < 2.1), "{gaps:?}");
+    assert!(gaps.iter().any(|&gap| gap > 1.9), "{gaps:?}");
+    // Each typed character is echoed on its own.
+    assert!(events.iter().any(|e| e[2] == "s"), "{cast}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop(c.stdin);
+    c.child.wait().unwrap();
+}
+
+#[test]
 fn tape_run_returns_the_report() {
     let dir = scratch("tape");
     let mut c = Client::start(&dir);

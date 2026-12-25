@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Recordings made by an AI agent through `vhs-rs mcp` look like `vhs-rs record` ones: styled, with pauses over 2 seconds shortened and typing shown at a natural speed.
 - A tape whose `Set Shell` isn't installed now says so.
 - `install.sh` no longer fails when the GitHub API limit is used up, as on shared CI machines.
 

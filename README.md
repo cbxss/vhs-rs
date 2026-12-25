@@ -1,10 +1,10 @@
 # vhs-rs
 
-**Turn your VHS tapes into tests: fail CI when the terminal shows the wrong thing.**
+**Record your terminal as a GIF or screenshot with one binary and nothing else to install.**
 
-One binary records or scripts a real terminal, checks what appears on screen, and records
-it as a GIF, screenshot or video. Use `.tape` files, TypeScript, or let an AI
-agent drive.
+Record by hand, script it with a VHS `.tape` file or TypeScript, or let an AI
+agent do it. Video works too, with ffmpeg. The same tapes can check what is on
+screen and fail CI when it is wrong.
 
 <img alt="vhs-rs edits a file in vi, verifies the saved result, and captures a screenshot" src="https://raw.githubusercontent.com/cbxss/vhs-rs/main/examples/readme.gif" width="700" />
 
@@ -23,10 +23,10 @@ checks, reports and live control. Compared with VHS 2:
 |  | VHS | vhs-rs |
 | --- | --- | --- |
 | Needs installed | ffmpeg | A shell |
-| Fail when the screen is wrong | Compare text output yourself | `Assert /regex/`, exit code 1, screenshot of the failure |
 | Record by hand | Writes a tape to edit and run | Writes the GIF |
-| Machine-readable results | No | JSON report |
 | Change theme or speed later | Run the tape again | Re-render the recording |
+| Fail when the screen is wrong | Compare text output yourself | `Assert /regex/`, exit code 1, screenshot of the failure |
+| Machine-readable results | No | JSON report |
 | Live control | No | TypeScript, JSON REPL, MCP |
 | GIF, PNG | Yes | Yes |
 | MP4, WebM | Yes | Yes, with ffmpeg installed |
@@ -206,8 +206,9 @@ Leave `tapes` out to only install the binary.
 ## Give an AI agent a terminal
 
 `vhs-rs mcp` is an MCP server. The agent can type, press keys, wait for output,
-read the screen, look at screenshots, and save the session as a GIF, which
-makes interactive programs usable and testable:
+read the screen, look at screenshots, and record demos: ask it for "a GIF of my
+CLI" and it gets the same styling as `vhs-rs record`, with its thinking pauses
+shortened:
 
 ```sh
 claude mcp add terminal -- npx -y @cbxss/vhs-rs mcp
