@@ -1,0 +1,25 @@
+name: Bug report
+description: Something rendered wrong, hung, or failed
+body:
+  - type: textarea
+    id: tape
+    attributes:
+      label: Tape
+      description: The smallest tape (or SDK/REPL input) that shows the problem
+      render: elixir
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+      description: For rendering problems, attach the PNG or GIF. For failures, paste the output of `vhs-rs run --json`.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      placeholder: vhs-rs 0.4.0, macOS 15 on Apple Silicon
+    validations:
+      required: true

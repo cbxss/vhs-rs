@@ -124,7 +124,12 @@ jobs:
           RELEASE_TAG: ${{ needs.source.outputs.tag }}
         run: |
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --generate-notes --title "$RELEASE_TAG"
+            # A prerelease must not become "latest": install.sh follows that.
+            case "$RELEASE_TAG" in
+              *-*) prerelease=--prerelease ;;
+              *) prerelease= ;;
+            esac
+            gh release create "$RELEASE_TAG" --generate-notes --title "$RELEASE_TAG" $prerelease
           fi
           node npm/scripts/github-assets.mjs "$RELEASE_TAG" "$RUNNER_TEMP/release-artifacts"
 
@@ -138,8 +143,12 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux-x64
-          - os: macos-14
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-15
             platform: darwin-arm64
+          - os: macos-15-intel
+            platform: darwin-x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

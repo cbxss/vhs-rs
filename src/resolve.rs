@@ -70,7 +70,8 @@ pub enum Resolved {
         regex: Option<Regex>,
         timeout: Option<Duration>,
     },
-    /// End-of-run `Output` target: extension (as parsed, e.g. `.gif`) + path.
+    /// End-of-run `Output` target: extension (as parsed, e.g. `.gif`; `/` for
+    /// a PNG frame directory) + path.
     OutputTarget { ext: String, path: String },
     /// Mid-run path command: Screenshot / Capture.
     PathCommand { path: String },
@@ -140,7 +141,12 @@ fn resolve_one(cmd: &Command) -> Result<Resolved, String> {
             path: cmd.args.clone(),
         },
         Output => Resolved::OutputTarget {
-            ext: cmd.options.clone(),
+            // The parser reports directories as `.png` (VHS grammar).
+            ext: if cmd.args.ends_with('/') {
+                "/".into()
+            } else {
+                cmd.options.clone()
+            },
             path: cmd.args.clone(),
         },
         _ => Resolved::Passthrough,
@@ -241,6 +247,10 @@ mod tests {
             (
                 "Output golden.txt",
                 r#"OutputTarget { ext: ".txt", path: "golden.txt" }"#,
+            ),
+            (
+                "Output frames/",
+                r#"OutputTarget { ext: "/", path: "frames/" }"#,
             ),
             // Verbatim/no-data commands pass through.
             ("Hide", "Passthrough"),

@@ -76,6 +76,20 @@ test("require both platforms to have passed verification", () => {
   );
 });
 
+test("every additional platform must also have passed", () => {
+  const arm = {
+    id: 5,
+    name: "verify / verify (ubuntu-24.04-arm, linux-arm64, aarch64-unknown-linux-musl)",
+    status: "completed",
+    conclusion: "success",
+  };
+  assert.deepEqual(validate(run, [...jobs, arm]), validate());
+  assert.throws(
+    () => validate(run, [...jobs, { ...arm, conclusion: "failure" }]),
+    /verification did not pass/,
+  );
+});
+
 test("use the latest verification attempt, retaining earlier successful jobs on publish-only retries", () => {
   assert.deepEqual(validate(run, [...jobs, { ...jobs[2], id: 4 }]), validate());
   assert.throws(

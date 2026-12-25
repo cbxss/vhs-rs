@@ -1,0 +1,10 @@
+name: Feature request
+description: Something vhs-rs should do, or a VHS tape that doesn't work here
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: The goal helps more than the proposed solution. If a VHS tape doesn't work, include it.
+    validations:
+      required: true

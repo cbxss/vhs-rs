@@ -8,6 +8,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
+import { targets } from "./platforms.mjs";
 
 const exec = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -17,10 +18,7 @@ const version = JSON.parse(
 const platform =
   process.env.RELEASE_PLATFORM ??
   `${process.platform === "darwin" ? "darwin" : "linux"}-${process.arch}`;
-const target = {
-  "linux-x64": "x86_64-unknown-linux-musl",
-  "darwin-arm64": "aarch64-apple-darwin",
-}[platform];
+const target = targets[platform];
 if (!target || process.env.RELEASE_TAG !== `v${version}`)
   throw new Error("Invalid published release platform or tag");
 const artifacts = resolve(process.argv[2] ?? "release-artifacts");
@@ -68,22 +66,33 @@ try {
     installedBinary,
   ]);
 
-  const consumer = join(scratch, "consumer");
-  await mkdir(consumer);
-  await run(
-    "npm",
-    [
-      "install",
-      `@cbxss/vhs-rs@${version}`,
-      "--ignore-scripts",
-      "--include=optional",
-      "--no-audit",
-      "--no-fund",
-      "--cache",
-      join(scratch, "npm-cache"),
-    ],
-    { cwd: consumer },
-  );
+  // npm skips an optional package its registry cache doesn't list yet, which
+  // can take minutes after publishing. Start over until the binary arrives.
+  let consumer;
+  for (let attempt = 1; ; attempt++) {
+    consumer = join(scratch, `consumer-${attempt}`);
+    await mkdir(consumer);
+    await run(
+      "npm",
+      [
+        "install",
+        `@cbxss/vhs-rs@${version}`,
+        "--ignore-scripts",
+        "--include=optional",
+        "--no-audit",
+        "--no-fund",
+        "--cache",
+        join(scratch, `npm-cache-${attempt}`),
+      ],
+      { cwd: consumer },
+    );
+    const installed = await readdir(join(consumer, "node_modules/@cbxss"));
+    if (installed.includes(`vhs-rs-${platform}`)) break;
+    if (attempt === 20)
+      throw new Error(`npm still does not install vhs-rs-${platform}`);
+    console.log(`npm does not list vhs-rs-${platform} yet; retrying`);
+    await new Promise((resolve) => setTimeout(resolve, 30000));
+  }
   const binaryModule = await import(
     pathToFileURL(join(consumer, "node_modules/@cbxss/vhs-rs/dist/binary.js"))
   );

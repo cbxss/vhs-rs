@@ -18,8 +18,10 @@ os=$(uname -s)
 arch=$(uname -m)
 case "$os/$arch" in
   Linux/x86_64)  target="x86_64-unknown-linux-musl" ;;
+  Linux/aarch64|Linux/arm64) target="aarch64-unknown-linux-musl" ;;
   Darwin/arm64)  target="aarch64-apple-darwin" ;;
-  *) die "no prebuilt binary for $os/$arch yet — build from source: cargo build --release" ;;
+  Darwin/x86_64) target="x86_64-apple-darwin" ;;
+  *) die "no prebuilt binary for $os/$arch yet — build from source: cargo install --locked vhs-rs" ;;
 esac
 
 # Resolve the release tag. Fetch to a variable BEFORE grepping: in a
@@ -46,6 +48,20 @@ trap 'rm -rf "$tmp"' EXIT
 say "downloading $asset ($tag)"
 curl -fsSL "https://github.com/$REPO/releases/download/$tag/$asset" -o "$tmp/$asset" ||
   die "download failed: https://github.com/$REPO/releases/download/$tag/$asset"
+
+# Verify the download against its published checksum. Releases before v0.3.1
+# have none.
+if curl -fsSL "https://github.com/$REPO/releases/download/$tag/$asset.sha256" -o "$tmp/$asset.sha256" 2>/dev/null; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$tmp" && sha256sum -c "$asset.sha256" >/dev/null) || die "checksum mismatch for $asset"
+  elif command -v shasum >/dev/null 2>&1; then
+    (cd "$tmp" && shasum -a 256 -c "$asset.sha256" >/dev/null) || die "checksum mismatch for $asset"
+  else
+    say "note: no sha256sum or shasum found; checksum not verified"
+  fi
+else
+  say "note: $tag has no published checksum; not verified"
+fi
 
 tar -xzf "$tmp/$asset" -C "$tmp"
 mkdir -p "$INSTALL_DIR"

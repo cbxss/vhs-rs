@@ -13,7 +13,7 @@ pub(super) struct Request {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Operation {
+pub(in crate::repl) enum Operation {
     Type {
         text: String,
         speed_ms: Option<u32>,
@@ -50,20 +50,23 @@ pub(super) enum Operation {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum MatchScope {
+pub(in crate::repl) enum MatchScope {
     Line,
     Screen,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Configuration {
+pub(in crate::repl) struct Configuration {
     shell: Option<String>,
     typing_speed_ms: Option<u32>,
     wait_timeout_ms: Option<u32>,
     width: Option<u16>,
     height: Option<u16>,
+    columns: Option<u16>,
+    rows: Option<u16>,
     font_size: Option<u16>,
+    font_family: Option<String>,
     theme: Option<String>,
 }
 
@@ -86,7 +89,7 @@ fn duration(ms: Option<u32>) -> String {
     ms.map(|ms| format!("{ms}ms")).unwrap_or_default()
 }
 
-pub(super) fn commands(op: Operation) -> Result<Vec<Command>, String> {
+pub(in crate::repl) fn commands(op: Operation) -> Result<Vec<Command>, String> {
     use TokenType::*;
     let cmd = match op {
         Operation::Type { text, speed_ms } => command(Type, text, duration(speed_ms)),
@@ -168,13 +171,16 @@ pub(super) fn commands(op: Operation) -> Result<Vec<Command>, String> {
         Operation::Capture { path } => path_command(Capture, path)?,
         Operation::Output { path } => {
             let mut cmd = path_command(Output, path)?;
+            if cmd.args.ends_with('/') {
+                return Ok(vec![cmd]); // PNG frame directory
+            }
             let ext = std::path::Path::new(&cmd.args)
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
             if !matches!(
                 ext,
-                "gif" | "png" | "txt" | "ascii" | "test" | "cast" | "jsonl"
+                "gif" | "mp4" | "webm" | "png" | "txt" | "ascii" | "test" | "cast" | "jsonl"
             ) {
                 return Err("unsupported output extension".into());
             }
@@ -227,10 +233,20 @@ fn configuration(settings: Configuration) -> Result<Vec<Command>, String> {
     if let Some(ms) = settings.wait_timeout_ms {
         set("WaitTimeout", duration(Some(ms)));
     }
+    if (settings.width.is_some() && settings.columns.is_some())
+        || (settings.height.is_some() && settings.rows.is_some())
+    {
+        return Err("set either width/height or columns/rows, not both".into());
+    }
+    if let Some(family) = settings.font_family {
+        set("FontFamily", family);
+    }
     // Bound allocations before constructing a renderer.
     for (key, value, min, max) in [
         ("Width", settings.width, 200, 4096),
         ("Height", settings.height, 200, 4096),
+        ("Columns", settings.columns, 10, 500),
+        ("Rows", settings.rows, 2, 200),
         ("FontSize", settings.font_size, 8, 128),
     ] {
         if let Some(value) = value {

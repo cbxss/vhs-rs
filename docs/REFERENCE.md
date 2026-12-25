@@ -88,6 +88,45 @@ out. Long sessions keep the in-memory event log, so the intended long-running
 workflow is `vhs-rs repl --record session.jsonl` followed by `vhs-rs render`;
 bounded retention is a future extension, not part of protocol v1.
 
+### Record by hand
+
+`vhs-rs record [demo.gif]` opens a plain shell of the same kind as yours and
+writes the file when it exits. Any `render` format works.
+
+| option | default | |
+| --- | --- | --- |
+| `--columns`, `--rows` | 80, 24 | size, at most your window's |
+| `--theme` | Catppuccin Mocha | |
+| `--idle-limit` | 2s | shorten longer pauses to this |
+| `--my-shell` | off | your own shell setup, prompt and aliases |
+| `--save x.jsonl` | off | keep the recording for `render` |
+| `-- program args` | | record this instead of a shell |
+
+The size is fixed for the whole recording; resizing your window doesn't change
+it. Keystrokes are not stored, so a hidden password prompt stays hidden. A saved
+recording holds everything that was on screen, even if it was cleared later, and
+is readable only by you. Check it before sharing.
+
+### MCP server
+
+`vhs-rs mcp` speaks the Model Context Protocol over stdio and manages one
+terminal, opened on first use (100x30, bash) and closed with the connection.
+
+| tool | what it does |
+| --- | --- |
+| `terminal_open` | fresh terminal with a chosen `shell`, `columns`, `rows`, `theme` |
+| `terminal_type` | type `text`, with `submit` to press Enter |
+| `terminal_press` | press a `key` or chord, `count` times |
+| `terminal_wait` | wait for a `pattern`, or for the prompt |
+| `terminal_screen` | screen text and cursor |
+| `terminal_screenshot` | PNG image, also saved to `path` if given |
+| `terminal_record` | save the session to `path` (`.gif`, `.cast`, ...) on close |
+| `terminal_close` | end the session and write recordings |
+| `tape_run` | run a whole tape separately and return its JSON report |
+
+Actions return the screen shortly afterwards. Failures are tool errors that
+include the screen.
+
 ### Record now, render later
 
 `--record` on `run` or `repl` streams a native JSONL timeline as the session
@@ -128,9 +167,9 @@ and hidden spans are cut the same way VHS cuts `Hide`/`Show` sections.
 Two runs of the same tape produce byte-identical `.txt` artifacts — diff them
 and you have a regression test (this repo's own test suite does exactly that,
 see [`tests/golden.rs`](../tests/golden.rs)). vhs-rs makes this hold by pinning
-the shell (`bash --noprofile --norc -i`), the prompts (`PS1="> "`, which the
+the shell (`bash --noprofile --norc -i`), the prompts (`> `, which the
 default `Wait` pattern matches, and `PS2="... "`, which deliberately doesn't —
-a shell stuck on an unclosed quote times out instead of passing), `TERM`, and
+a shell stuck on an unclosed quote times out instead of passing), `TERM`, `COLORTERM`, and
 the locale, and by waiting for the prompt before the first keystroke. It also sets `VHS_RS=1` in the child so
 your scripts can tell they're being recorded.
 
@@ -153,7 +192,8 @@ following reference describes vhs-rs's supported commands and limits.
 `Home`/`End`, …) with `[@speed] [count]`, chords (`Ctrl+Shift+O`, `Alt+.`),
 `Sleep`, `Wait[+Line|+Screen][@timeout] [/re/]`, `Screen`, `Screenshot`,
 `Hide`/`Show`, `Require`, `Env`, `Source`, `Copy`/`Paste`,
-`Output .gif/.png/.txt/.ascii/.test/.cast/.jsonl`, and `Set` for the full VHS
+`Output .gif/.mp4/.webm/.png/.txt/.ascii/.test/.cast/.jsonl` or a directory
+such as `frames/`, and `Set` for the full VHS
 settings list. Arrow keys respect application cursor mode, so vim and fzf
 behave.
 
@@ -170,11 +210,14 @@ behave.
 
 ### Different or dropped
 
-- `Output x.mp4` / `x.webm` — dropped; video needs ffmpeg, which is the kind
-  of dependency this project exists to not have. Make a `.gif` or `.cast`.
+- `Output x.mp4` / `x.webm` need ffmpeg on `PATH`. Without it the run fails
+  before the first command, with exit code 4. `LoopOffset` applies to GIFs only.
+- `Output frames/` (trailing slash) writes complete `frame-00001.png`, ... at
+  `Framerate` frames per second and replaces frames from an earlier run. VHS
+  writes separate text and cursor layers instead.
 - `Copy`/`Paste` use an internal clipboard, never the system one.
-- `Set FontFamily` is accepted but ignored — the font is embedded
-  (JetBrains Mono, with a Nerd Font symbols fallback so powerline glyphs work).
+- `Set FontFamily` takes an installed font or a comma-separated list, and falls
+  back to the embedded JetBrains Mono with a warning. See [Fonts](#fonts).
 - `ScrollUp`/`ScrollDown` send real mouse-wheel events when the program has
   enabled mouse reporting (vim, htop, fzf); otherwise they warn and do nothing.
 
@@ -186,14 +229,28 @@ behave.
 - Strings have no escape sequences. `Type "printf '\n'"` sends a literal
   backslash-n to the shell, which is usually what you want.
 - After the first action command, only `TypingSpeed`, `WaitTimeout`,
-  `WaitPattern`, `PlaybackSpeed`, and `Theme` may be `Set` — the terminal's
-  geometry is fixed once the shell spawns. VHS silently ignores late setting
-  changes; vhs-rs makes them a `check` error.
+  `WaitPattern`, `PlaybackSpeed`, and `Theme` can still be `Set`. Others are
+  ignored with a warning, because the picture's size is fixed by then. `Env`
+  and `Set Shell` are the exception: they apply wherever they appear.
+- Programs can ask the terminal for its cursor position, colors and type, and
+  get the answers xterm.js gives.
+
+### Fonts
+
+Each character is drawn from the first of these that has it: the `FontFamily`
+font, embedded JetBrains Mono, embedded Nerd Font symbols, any font installed on
+the machine (color emoji and CJK fonts first), an embedded monochrome emoji
+font, and finally `□`.
+
+Installed fonts differ between machines, and so does the picture. For identical
+images everywhere, set `VHS_RS_NO_SYSTEM_FONTS=1` in the environment that runs
+vhs-rs; only embedded fonts are then used. Text output never depends on fonts.
 
 ### Settings
 
 Defaults match VHS: 1200×600 canvas, padding 60, font size 22, typing speed
-50ms, wait timeout 15s, wait pattern `>$`. Plus `Theme` (348 built-in names or
+50ms, wait timeout 15s, wait pattern `>$`. `Columns` and `Rows` set the exact terminal
+size instead of `Width` and `Height`. Plus `Theme` (348 built-in names or
 inline JSON), `WindowBar` (`Colorful`, `ColorfulRight`, `Rings`, `RingsRight`),
 `BorderRadius`, `Margin`/`MarginFill`, `LetterSpacing`, `LineHeight`,
 `Framerate` (GIF max fps, capped at 50), `PlaybackSpeed`, `LoopOffset`,
@@ -202,18 +259,16 @@ spawned with its no-config flags).
 
 ## How is this different from VHS?
 
-VHS renders through Chromium, ttyd, and ffmpeg. It also supports integration
-testing using text/golden output. vhs-rs uses a native terminal model and renderer
-and adds explicit assertions, structured reports, and failure artifacts.
-
-vhs-rs keeps the tape language and does the terminal work itself:
+VHS 2 has its own terminal and renderer, and needs ffmpeg for every output
+(versions before 2 also needed Chromium and ttyd). It supports integration testing
+using text/golden output. vhs-rs draws GIFs and PNGs without ffmpeg and adds
+explicit assertions, structured reports, and failure artifacts.
 
 |  | VHS | vhs-rs |
 | --- | --- | --- |
-| runtime deps | Chromium, ttyd, ffmpeg | chosen shell (Bash by default) |
-| `Wait` | polls via JS eval | event-driven, re-checked per output chunk |
+| runtime deps | ffmpeg | chosen shell (Bash by default) |
 | assertions | — | `Assert`, exit code 1 |
 | machine output | prose on stderr | `--json` report |
 | failure artifacts | — | screen dumped as `.txt` + `.png`, always |
-| `.mp4`/`.webm` | yes | no |
+| `.mp4`/`.webm` | yes | with ffmpeg installed |
 

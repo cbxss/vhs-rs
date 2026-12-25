@@ -8,16 +8,12 @@ import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
+import { packages as names } from "./platforms.mjs";
 const exec = promisify(execFile);
 const script = resolve(dirname(fileURLToPath(import.meta.url)), "publish.mjs");
 const { version } = JSON.parse(
   await readFile(new URL("../vhs-rs/package.json", import.meta.url)),
 );
-const names = [
-  "@cbxss/vhs-rs-linux-x64",
-  "@cbxss/vhs-rs-darwin-arm64",
-  "@cbxss/vhs-rs",
-];
 
 test("release ordering, identical retries, mismatch rejection and missing artifacts", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "vhs-release-test-"));
@@ -102,7 +98,7 @@ else throw new Error('Unexpected npm command');
   await exec(process.execPath, args, { env });
   assert.equal(
     (await readFile(join(dir, "order"), "utf8")).trim().split("\n").length,
-    3,
+    names.length,
   );
   const remote = JSON.parse(await readFile(join(dir, "remote.json")));
   remote[names[0]] = "sha512-wrong";
@@ -112,7 +108,7 @@ else throw new Error('Unexpected npm command');
   );
   await rm(join(artifacts, "vhs-rs-darwin-arm64.tgz"));
   await assert.rejects(exec(process.execPath, args, { env }), (error) =>
-    error.stderr.includes("both platform packages"),
+    error.stderr.includes("all platform packages"),
   );
   await assert.rejects(
     exec(process.execPath, args, {

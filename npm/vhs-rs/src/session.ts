@@ -108,7 +108,10 @@ export class Session {
         wait_timeout_ms: options.waitTimeoutMs,
         width: options.width,
         height: options.height,
+        columns: options.columns,
+        rows: options.rows,
         font_size: options.fontSize,
+        font_family: options.fontFamily,
         theme: options.theme,
       };
       await session.request({ op: "configure", settings });

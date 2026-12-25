@@ -20,6 +20,8 @@
 
 use crate::snapshot::{Cell, CellAttrs, Color, Cursor, GridSnapshot};
 use avt::Vt;
+use unicode_normalization::UnicodeNormalization;
+use unicode_width::UnicodeWidthChar;
 
 /// The offscreen screen model for one session.
 pub struct Term {
@@ -48,8 +50,18 @@ impl Term {
     }
 
     /// Feeds decoded (boundary-safe UTF-8) child output into the emulator.
+    ///
+    /// avt gives zero-width characters a cell of their own, which shifts the
+    /// rest of the line. Accents are composed onto their base letter where
+    /// Unicode has a single character for the pair (macOS file names arrive
+    /// decomposed); joiners, variation selectors and other marks are dropped.
     pub fn feed(&mut self, s: &str) {
-        self.vt.feed_str(s);
+        if s.chars().any(is_zero_width) {
+            let fixed: String = s.nfc().filter(|&c| !is_zero_width(c)).collect();
+            self.vt.feed_str(&fixed);
+        } else {
+            self.vt.feed_str(s);
+        }
     }
 
     /// Current size as `(cols, rows)`.
@@ -141,6 +153,12 @@ impl Term {
     }
 }
 
+/// Printable but occupying no cell. Control characters have no width
+/// (`None`) and must pass through; the ASCII check keeps the scan cheap.
+fn is_zero_width(c: char) -> bool {
+    !c.is_ascii() && c.width() == Some(0)
+}
+
 fn convert_cell(cell: &avt::Cell) -> Cell {
     let pen = cell.pen();
 
@@ -183,6 +201,15 @@ mod tests {
         term.feed("\r\n");
         assert_eq!(term.current_line(), "");
         assert!(term.text().starts_with("hello\n"));
+    }
+
+    #[test]
+    fn zero_width_characters_take_no_cell() {
+        let mut term = Term::new(20, 2);
+        // Heart + variation selector, decomposed e-acute, a ZWJ sequence.
+        term.feed("\x1b[1m\u{2764}\u{FE0F}x\r\ncafe\u{301}!\u{1F469}\u{200D}\u{1F4BB}|");
+        assert_eq!(term.text(), "\u{2764}x\ncaf\u{e9}!\u{1F469}\u{1F4BB}|");
+        assert_eq!(term.cursor().col, 10);
     }
 
     #[test]

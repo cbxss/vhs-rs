@@ -5,7 +5,7 @@ All stdout is UTF-8 newline-delimited JSON. Diagnostics go to stderr.
 The first response is:
 
 ```json
-{"kind":"ready","version":1,"binary_version":"0.3.1"}
+{"kind":"ready","version":1,"binary_version":"0.4.0"}
 ```
 
 Requests have exactly `id` and `command`. IDs are strictly increasing positive
@@ -33,7 +33,7 @@ Operations:
 
 | op | fields |
 | --- | --- |
-| configure | settings: shell, typing_speed_ms, wait_timeout_ms, width, height, font_size, theme (all optional) |
+| configure | settings: shell, typing_speed_ms, wait_timeout_ms, width, height, columns, rows, font_size, font_family, theme (all optional) |
 | type | text; optional speed_ms |
 | press | key; optional count (1–65535, non-chord keys only) |
 | wait | optional pattern, scope, timeout_ms |
@@ -47,7 +47,7 @@ Text and paths are JSON strings, not tape source. Match patterns use Rust regex
 syntax. Scope is `line` or `screen`; waits without a pattern default to the
 current line/default prompt, other matches default to screen. Durations are
 unsigned 32-bit integer milliseconds. Configuration must precede actions;
-width/height are 200–4096 canvas pixels, font size 8–128, theme a built-in name.
+width/height are 200–4096 canvas pixels; columns (10–500) and rows (2–200) replace them. Font size is 8–128, theme a built-in name.
 Configuration is validated as a whole before applying any settings.
 
 Recoverable command errors permit more requests unless strict mode is enabled.

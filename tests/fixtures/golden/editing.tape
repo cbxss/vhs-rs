@@ -12,7 +12,7 @@ Set WaitTimeout 10s
 Type "echo edit-wrong"
 Backspace 5
 Type "right"
-Enter
+Enter@1s
 Wait
 
 Assert /edit-right/
@@ -22,7 +22,7 @@ Ctrl+U
 Wait
 
 Type "echo done"
-Enter
+Enter@1s
 Wait
 
 Assert /done/

@@ -5,7 +5,7 @@
 //! (vhs_rs's primary consumer is an AI agent, so exit codes and JSON shape are
 //! part of the stable contract).
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
@@ -13,6 +13,8 @@ use clap::{Args, Parser, Subcommand};
 use crate::command::Command;
 use crate::error::{ExitKind, ParseError, render_parse_errors};
 use crate::report::ReportBuilder;
+
+const STARTER_TAPE: &str = include_str!("starter.tape");
 
 const EXIT_CODES_HELP: &str = "\
 Exit codes:
@@ -54,9 +56,63 @@ enum Cmd {
     #[command(after_help = EXIT_CODES_HELP)]
     Render(RenderArgs),
 
+    /// Record a GIF by using a terminal by hand
+    #[command(after_help = EXIT_CODES_HELP)]
+    Record(RecordArgs),
+
+    /// Write a commented starter tape
+    New(NewArgs),
+
+    /// Serve a live terminal to AI agents over the Model Context Protocol
+    /// (stdio)
+    Mcp,
+
     /// Drive a persistent PTY with one tape-language line at a time
     #[command(after_help = EXIT_CODES_HELP)]
     Repl(ReplArgs),
+}
+
+#[derive(Args)]
+struct RecordArgs {
+    /// File to write; the extension picks the format (.gif, .mp4, .webm, .cast,
+    /// ...). An existing file is replaced. Video needs ffmpeg
+    #[arg(default_value = "demo.gif")]
+    output: String,
+
+    /// Width in characters (at most your window's)
+    #[arg(long, default_value_t = 80)]
+    columns: usize,
+
+    /// Height in lines (at most your window's)
+    #[arg(long, default_value_t = 24)]
+    rows: usize,
+
+    /// Colors: builtin theme name or inline JSON
+    #[arg(long, default_value = "Catppuccin Mocha")]
+    theme: String,
+
+    /// Shorten pauses longer than this
+    #[arg(long, value_parser = parse_timeout, value_name = "DURATION", default_value = "2s")]
+    idle_limit: Duration,
+
+    /// Use your own shell setup and prompt instead of a plain one
+    #[arg(long)]
+    my_shell: bool,
+
+    /// Also keep the recording as a .jsonl, to restyle later with `render`.
+    /// It holds everything that was on screen, so check it before sharing
+    #[arg(long, value_name = "PATH")]
+    save: Option<String>,
+
+    /// Record this program instead of a shell: `vhs-rs record -- htop`
+    #[arg(last = true)]
+    command: Vec<String>,
+}
+
+#[derive(Args)]
+struct NewArgs {
+    /// Path of the tape to create (`.tape` is appended when missing)
+    path: String,
 }
 
 #[derive(Args)]
@@ -65,7 +121,8 @@ struct RenderArgs {
     input: String,
 
     /// Output path, repeatable; the extension picks the format
-    /// (.gif, .png, .txt, .cast)
+    /// (.gif, .mp4, .webm, .png, .txt, .cast; a trailing / writes PNG frames).
+    /// Video needs ffmpeg
     #[arg(short, long = "output", value_name = "PATH", required = true)]
     output: Vec<String>,
 
@@ -171,6 +228,18 @@ pub fn main() -> i32 {
     match cli.command {
         Some(Cmd::Run(args)) => run(args),
         Some(Cmd::Check(args)) => check(args),
+        Some(Cmd::Record(args)) => crate::record::record(&crate::record::RecordRequest {
+            output: args.output,
+            columns: args.columns,
+            rows: args.rows,
+            theme: args.theme,
+            idle_limit: args.idle_limit,
+            my_shell: args.my_shell,
+            save: args.save,
+            command: args.command,
+        }),
+        Some(Cmd::New(args)) => new_tape(&args.path),
+        Some(Cmd::Mcp) => crate::repl::mcp::serve(),
         Some(Cmd::Render(args)) => crate::cmd_render::render(&crate::cmd_render::RenderRequest {
             input: args.input,
             outputs: args.output,
@@ -189,6 +258,33 @@ pub fn main() -> i32 {
             json_input: args.json_input,
         }),
         None => run(cli.run),
+    }
+}
+
+/// `vhs-rs new`: writes the starter tape, never over an existing file.
+fn new_tape(path: &str) -> i32 {
+    let path = if path.ends_with(".tape") {
+        path.to_string()
+    } else {
+        format!("{path}.tape")
+    };
+    let stem = std::path::Path::new(&path)
+        .file_stem()
+        .map_or("demo".into(), |s| s.to_string_lossy().replace('"', ""));
+    let write = || -> std::io::Result<()> {
+        crate::util::ensure_parent(std::path::Path::new(&path))?;
+        let mut file = std::fs::File::create_new(&path)?;
+        file.write_all(STARTER_TAPE.replace("{stem}", &stem).as_bytes())
+    };
+    match write() {
+        Ok(()) => {
+            println!("Created {path}. Run it with: vhs-rs {path}");
+            ExitKind::Success as i32
+        }
+        Err(e) => {
+            eprintln!("vhs-rs: could not create {path}: {e}");
+            ExitKind::Runtime as i32
+        }
     }
 }
 

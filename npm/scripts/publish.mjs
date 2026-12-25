@@ -5,6 +5,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { packages as order } from "./platforms.mjs";
 const exec = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const version = JSON.parse(
@@ -37,13 +38,8 @@ for (const dir of await readdir(releaseDir)) {
     packages.set(manifest.name, { path, integrity });
   }
 }
-const order = [
-  "@cbxss/vhs-rs-linux-x64",
-  "@cbxss/vhs-rs-darwin-arm64",
-  "@cbxss/vhs-rs",
-];
 if (packages.size !== order.length || order.some((name) => !packages.has(name)))
-  throw new Error("Expected the SDK and both platform packages");
+  throw new Error("Expected the SDK and all platform packages");
 // Read the exact version: the aggregate package document used by npm view can
 // lag a successful publication and return a cached 404 for a brand-new package.
 const registry =
@@ -93,12 +89,15 @@ for (const name of order) {
       "--tag",
       expectedTag,
       "--ignore-scripts",
+      // Signed proof of the source commit and workflow. Needs the job's
+      // id-token permission, whichever way npm itself authenticates.
+      ...(process.env.GITHUB_ACTIONS ? ["--provenance"] : []),
       "--loglevel",
       "verbose",
     ]);
     process.stdout.write(result.stdout);
   }
-  // The SDK is not published until both platform versions are visible.
+  // The SDK is not published until every platform version is visible.
   // Registry propagation can exceed a minute after npm accepts an upload.
   let visible = false;
   for (let attempt = 0; attempt < 90; attempt++) {

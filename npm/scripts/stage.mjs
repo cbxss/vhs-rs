@@ -3,12 +3,13 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { licenses, platforms, targets } from "./platforms.mjs";
 
 const exec = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const [target, binaryArg] = process.argv.slice(2);
-if (!["linux-x64", "darwin-arm64"].includes(target) || !binaryArg)
-  throw new Error("Usage: stage.mjs <linux-x64|darwin-arm64> <binary>");
+if (!platforms.includes(target) || !binaryArg)
+  throw new Error(`Usage: stage.mjs <${platforms.join("|")}> <binary>`);
 const binary = resolve(binaryArg);
 const manifest = JSON.parse(
   await readFile(join(root, "npm/vhs-rs/package.json")),
@@ -41,7 +42,7 @@ for (const name of [`vhs-rs-${target}`, "vhs-rs"]) {
   }
   await cp(join(root, "npm/vhs-rs/README.md"), join(dir, "README.md"));
   await cp(join(root, "LICENSE"), join(dir, "LICENSE"));
-  for (const license of ["OFL.txt", "SYMBOLS-LICENSE.txt"])
+  for (const license of licenses)
     await cp(join(root, "assets/fonts", license), join(dir, license));
   const packed = await exec(
     "npm",
@@ -51,18 +52,14 @@ for (const name of [`vhs-rs-${target}`, "vhs-rs"]) {
   console.log(JSON.parse(packed.stdout)[0].filename);
 }
 // The GitHub installer and npm package ship the same tested executable.
-const rustTarget = {
-  "linux-x64": "x86_64-unknown-linux-musl",
-  "darwin-arm64": "aarch64-apple-darwin",
-}[target];
-const legacyName = `vhs-rs-${rustTarget}`;
+const legacyName = `vhs-rs-${targets[target]}`;
 const legacy = join(staging, legacyName);
 await mkdir(legacy);
 await cp(binary, join(legacy, "vhs-rs"));
 await chmod(join(legacy, "vhs-rs"), 0o755);
 for (const file of ["LICENSE", "README.md"])
   await cp(join(root, file), join(legacy, file));
-for (const file of ["OFL.txt", "SYMBOLS-LICENSE.txt"])
+for (const file of licenses)
   await cp(join(root, "assets/fonts", file), join(legacy, file));
 await exec("tar", [
   "-czf",

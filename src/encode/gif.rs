@@ -26,8 +26,8 @@
 //! accumulated palette as their local table, so they stay exact):
 //!
 //! - the unique-color count exceeds 256 (gradients, images), after which
-//!   each frame is indexed exactly when it fits in 256 colors and
-//!   NeuQuant-quantized otherwise;
+//!   each frame is indexed exactly when it fits in 256 colors; otherwise
+//!   near-identical shades merge, or NeuQuant quantizes photo-like frames;
 //! - the buffer grows past [`MAX_BUFFERED_BYTES`].
 //!
 //! # Dirty rects
@@ -96,7 +96,7 @@ pub enum PaletteMode {
     Global(usize),
     /// The recording exceeded 256 unique colors (or the frame buffer's
     /// memory cap), so frames carry local palettes: exact where a frame fits
-    /// in 256 colors, NeuQuant-quantized otherwise.
+    /// in 256 colors, reduced otherwise.
     PerFrame,
 }
 
@@ -125,11 +125,32 @@ struct Palette {
     map: HashMap<[u8; 3], u8>,
     /// Flat `[r, g, b, ...]`, `map.len() * 3` bytes, in index order.
     colors: Vec<u8>,
+    /// Memoized [`Palette::nearest`] results.
+    near: HashMap<[u8; 3], u8>,
 }
 
 impl Palette {
     fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// Index for `rgb`, or for the closest color once the table is full.
+    fn nearest(&mut self, rgb: [u8; 3]) -> u8 {
+        if let Some(i) = self.index(rgb).or_else(|| self.near.get(&rgb).copied()) {
+            return i;
+        }
+        let distance = |c: &[u8; 3]| -> u32 {
+            c.iter()
+                .zip(rgb)
+                .map(|(&a, b)| u32::from(a.abs_diff(b)).pow(2))
+                .sum()
+        };
+        let i = (0u8..=255)
+            .zip(self.colors.as_chunks::<3>().0)
+            .min_by_key(|(_, c)| distance(c))
+            .map_or(0, |(i, _)| i);
+        self.near.insert(rgb, i);
+        i
     }
 
     /// Index for `rgb`, inserting it if the table has room. `None` when the
@@ -159,6 +180,41 @@ impl Palette {
         }
         Some(out)
     }
+}
+
+/// Fits an image into 256 colors by merging near-identical shades, returning
+/// the flat palette and one index per pixel.
+///
+/// Antialiasing gives styled terminal frames hundreds of shades between a few
+/// real colors. NeuQuant samples pixels, so it turns small accents such as a
+/// colored prompt grey. Here each group of close shades becomes its most
+/// common member, which keeps every solid color exact. `None` if shades 16
+/// levels apart would have to merge (photos), where NeuQuant does better.
+fn merge_shades(rgba: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+    for &[r, g, b, _] in pixels {
+        *counts.entry([r, g, b]).or_default() += 1;
+    }
+    // Most common first; ties by value, so output is deterministic.
+    let mut colors: Vec<([u8; 3], usize)> = counts.into_iter().collect();
+    colors.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    (1..=4).find_map(|shift| {
+        let mut palette = Palette::default();
+        let mut groups: HashMap<[u8; 3], u8> = HashMap::new();
+        let mut index: HashMap<[u8; 3], u8> = HashMap::with_capacity(colors.len());
+        for &(rgb, _) in &colors {
+            let group = rgb.map(|c| c >> shift);
+            let i = match groups.get(&group) {
+                Some(&i) => i,
+                None => *groups.entry(group).or_insert(palette.index(rgb)?),
+            };
+            index.insert(rgb, i);
+        }
+        let indices = pixels.iter().map(|&[r, g, b, _]| index[&[r, g, b]]);
+        Some((palette.colors, indices.collect()))
+    })
 }
 
 /// A full-size indexed frame buffered until the global palette is final.
@@ -320,6 +376,16 @@ fn crop(buf: &[u8], full_width: usize, bpp: usize, rect: (usize, usize, usize, u
     out
 }
 
+impl super::FrameSink for GifEncoder {
+    fn push_frame(&mut self, timestamp: Duration, rgba: &[u8]) -> io::Result<()> {
+        Self::push_frame(self, timestamp, rgba)
+    }
+
+    fn finish(self) -> io::Result<()> {
+        Self::finish(self).map(|_| ())
+    }
+}
+
 impl GifEncoder {
     /// Creates `path` (and any missing parent directories). The GIF header
     /// is written lazily — see module docs on the global-palette strategy —
@@ -356,10 +422,9 @@ impl GifEncoder {
     /// are appended at the end, delays travel with their frames, and total
     /// duration is unchanged. Clamped to 0..=100; 0 disables rotation.
     ///
-    /// Requires the global-palette (buffered) path: if encoding falls back
-    /// to per-frame palettes (>256 unique colors or the memory cap), frames
-    /// have already streamed to disk in original order and
-    /// [`GifEncoder::finish`] returns an error.
+    /// Requires buffering every frame against one palette: colors past the
+    /// 256th map to their nearest neighbor, and a recording over the memory
+    /// cap makes [`GifEncoder::finish`] return an error.
     pub fn set_loop_offset(&mut self, percent: f64) {
         self.loop_offset_percent = percent.clamp(0.0, 100.0);
     }
@@ -465,9 +530,8 @@ impl GifEncoder {
             Sink::Streaming { encoder, .. } => {
                 if self.loop_offset_percent > 0.0 {
                     return Err(io::Error::other(
-                        "LoopOffset requires the global-palette path (at most 256 unique \
-                         colors and a recording small enough to buffer); this recording \
-                         fell back to per-frame palettes",
+                        "LoopOffset needs the whole recording in memory, and this one is \
+                         too long; shorten it or drop LoopOffset",
                     ));
                 }
                 (encoder.into_inner()?, PaletteMode::PerFrame)
@@ -519,6 +583,18 @@ impl GifEncoder {
             let px = rgba.len() / 4;
             let within_budget = (frames.len() + 1).saturating_mul(px) <= MAX_BUFFERED_BYTES;
             if within_budget && let Some(indices) = palette.index_frame(rgba) {
+                frames.push(IndexedFrame { indices, delay_cs });
+                return Ok(());
+            }
+            // Rotation needs every frame in memory, so with a loop offset
+            // surplus colors (color emoji, gradients) are approximated.
+            if within_budget && self.loop_offset_percent > 0.0 {
+                let indices = rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| palette.nearest([p[0], p[1], p[2]]))
+                    .collect();
                 frames.push(IndexedFrame { indices, delay_cs });
                 return Ok(());
             }
@@ -606,7 +682,7 @@ impl GifEncoder {
 
     /// Streams one frame immediately (fallback mode): dirty-rect cropped,
     /// indexed exactly against a frame-local palette when the region fits in
-    /// 256 colors, NeuQuant-quantized otherwise.
+    /// 256 colors, reduced otherwise.
     fn stream_frame(&mut self, rgba: &[u8], delay_cs: u16) -> io::Result<()> {
         let width = self.opts.width as usize;
         let height = self.opts.height as usize;
@@ -630,11 +706,18 @@ impl GifEncoder {
                 buffer: Cow::Owned(indices),
                 ..Frame::default()
             },
-            None => {
-                self.scratch.clear();
-                self.scratch.extend_from_slice(&region_buf);
-                Frame::from_rgba_speed(w as u16, h as u16, &mut self.scratch, 10)
-            }
+            None => match merge_shades(&region_buf) {
+                Some((colors, indices)) => Frame {
+                    palette: Some(colors),
+                    buffer: Cow::Owned(indices),
+                    ..Frame::default()
+                },
+                None => {
+                    self.scratch.clear();
+                    self.scratch.extend_from_slice(&region_buf);
+                    Frame::from_rgba_speed(w as u16, h as u16, &mut self.scratch, 10)
+                }
+            },
         };
         frame.left = left as u16;
         frame.top = top as u16;
@@ -1083,27 +1166,47 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// A colored prompt covers a few dozen pixels among hundreds of
+    /// antialiasing shades, and must keep its exact color.
     #[test]
-    fn loop_offset_errors_after_palette_fallback() {
-        let path = tmp_path("loopoffset-fallback.gif");
-        let mut enc = GifEncoder::create(&path, GifOptions::new(20, 20)).unwrap();
-        enc.set_loop_offset(25.0);
-
-        // >256 unique colors forces streaming fallback; frames are already
-        // on disk in original order, so LoopOffset cannot be honored.
-        let mut f0 = Vec::with_capacity(20 * 20 * 4);
-        for i in 0..400u16 {
-            f0.extend_from_slice(&[(i % 256) as u8, (i / 256) as u8 * 90 + 10, 77, 255]);
+    fn small_accents_survive_color_reduction() {
+        let path = tmp_path("accents.gif");
+        let (w, h) = (100usize, 100usize);
+        let mut enc = GifEncoder::create(&path, GifOptions::new(100, 100)).unwrap();
+        let accent = [90, 86, 224, 255];
+        let mut frame = solid_sized([30, 30, 46], w, h);
+        let px = frame.as_chunks_mut::<4>().0;
+        px[..20].fill(accent);
+        for i in 0..600usize {
+            let shade = (i % 200) as u8;
+            px[1000 + i] = [shade, shade / 2 + (i / 200) as u8 * 3, 60, 255];
         }
-        enc.push_frame(ms(0), &f0).unwrap();
+        enc.push_frame(ms(0), &frame).unwrap();
+        assert_eq!(enc.finish().unwrap().palette, PaletteMode::PerFrame);
+        let shown = decode(&path).composite(0);
+        assert_eq!(shown[..4], accent);
+        for (a, b) in frame.iter().zip(&shown) {
+            assert!(a.abs_diff(*b) < 16);
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn loop_offset_survives_more_than_256_colors() {
+        let path = tmp_path("loopoffset-colors.gif");
+        let mut enc = GifEncoder::create(&path, GifOptions::new(20, 20)).unwrap();
+        enc.set_loop_offset(50.0);
+
+        let mut colorful = Vec::with_capacity(20 * 20 * 4);
+        for i in 0..400u16 {
+            colorful.extend_from_slice(&[(i % 256) as u8, (i / 256) as u8 * 90 + 10, 77, 255]);
+        }
+        enc.push_frame(ms(0), &colorful).unwrap();
         enc.push_frame(ms(100), &patterned_two_colors()).unwrap();
 
-        let err = enc.finish().unwrap_err();
-        assert!(
-            err.to_string().contains("LoopOffset"),
-            "error should mention LoopOffset: {err}"
-        );
-
+        let stats = enc.finish().unwrap();
+        assert_eq!(stats.palette, PaletteMode::Global(256));
+        assert_eq!(stats.frames_written, 2);
         std::fs::remove_file(&path).ok();
     }
 

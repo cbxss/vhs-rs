@@ -157,6 +157,17 @@ pub struct RenderOptions {
     pub font_size: f32,
     pub line_height: f32,
     pub letter_spacing: f32,
+    /// Installed font family (or comma-separated list); `None` is the
+    /// embedded JetBrains Mono.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    /// Exact grid size (`Set Columns` / `Set Rows`): overrides `width` /
+    /// `height`. Not serialized; a timeline records the resulting pixels and
+    /// its own grid.
+    #[serde(skip)]
+    pub columns: Option<usize>,
+    #[serde(skip)]
+    pub rows: Option<usize>,
 }
 
 impl Default for RenderOptions {
@@ -173,6 +184,9 @@ impl Default for RenderOptions {
             font_size: 22.0,                // VHS defaultFontSize
             line_height: 1.0,               // VHS defaultLineHeight
             letter_spacing: 1.0,            // VHS defaultLetterSpacing (px, xterm.js semantics)
+            font_family: None,
+            columns: None,
+            rows: None,
         }
     }
 }
@@ -216,9 +230,21 @@ impl std::fmt::Debug for Renderer {
 }
 
 impl Renderer {
-    pub fn new(opts: RenderOptions, theme: Theme) -> Self {
-        let fonts = FontSet::new(opts.font_size);
+    pub fn new(mut opts: RenderOptions, theme: Theme) -> Self {
+        let fonts = FontSet::with_family(opts.font_size, opts.font_family.as_deref());
         let metrics = fonts.metrics(opts.line_height, opts.letter_spacing);
+        let edges = 2 * (opts.padding + opts.margin);
+        if let Some(cols) = opts.columns {
+            opts.width = (cols as f32 * metrics.cell_w).ceil() as usize + edges;
+        }
+        if let Some(rows) = opts.rows {
+            let bar = if opts.window_bar.is_some() {
+                opts.window_bar_size
+            } else {
+                0
+            };
+            opts.height = (rows as f32 * metrics.cell_h).ceil() as usize + bar + edges;
+        }
         let canvas = Canvas::new(opts.width, opts.height);
         Self {
             opts,
@@ -239,22 +265,19 @@ impl Renderer {
     /// derives from it, so a font-metrics change across versions can alter
     /// output pixel dimensions but never the replayed content.
     pub fn for_grid(mut opts: RenderOptions, theme: Theme, cols: usize, rows: usize) -> Self {
-        let fonts = FontSet::new(opts.font_size);
-        let metrics = fonts.metrics(opts.line_height, opts.letter_spacing);
-        let bar = if opts.window_bar.is_some() {
-            opts.window_bar_size
-        } else {
-            0
-        };
-        opts.width =
-            (cols as f32 * metrics.cell_w).ceil() as usize + 2 * (opts.padding + opts.margin);
-        opts.height =
-            (rows as f32 * metrics.cell_h).ceil() as usize + bar + 2 * (opts.padding + opts.margin);
+        opts.columns = Some(cols);
+        opts.rows = Some(rows);
         Self::new(opts, theme)
     }
 
     pub fn options(&self) -> &RenderOptions {
         &self.opts
+    }
+
+    /// The requested font family, when it isn't installed (the embedded font
+    /// is used instead).
+    pub fn missing_font_family(&self) -> Option<&str> {
+        self.fonts.missing_family()
     }
 
     pub fn theme(&self) -> &Theme {
@@ -975,6 +998,6 @@ mod tests {
         assert_eq!(cols, (1080.0 / m.cell_w).floor() as usize);
         assert_eq!(rows, (480.0 / m.cell_h).floor() as usize);
         assert!(cols >= 70, "default layout should fit a wide grid");
-        assert!(rows >= 20);
+        assert_eq!(rows, 16, "VHS fits 16 rows by default");
     }
 }

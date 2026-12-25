@@ -1,0 +1,29 @@
+{
+  "name": "@cbxss/vhs-rs-linux-arm64",
+  "version": "0.4.0",
+  "description": "Prebuilt vhs-rs binary for linux-arm64",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin",
+    "LICENSE",
+    "OFL.txt",
+    "EMOJI-OFL.txt",
+    "SYMBOLS-LICENSE.txt",
+    "README.md"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cbxss/vhs-rs.git",
+    "directory": "npm/vhs-rs-linux-arm64"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/cbxss/vhs-rs#readme"
+}

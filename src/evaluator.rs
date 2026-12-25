@@ -8,7 +8,7 @@
 
 use crate::artifacts::ArtifactRegistry;
 use crate::command::Command;
-use crate::encode::{cast, png, txt};
+use crate::encode::{cast, png, txt, video};
 use crate::error::ExitKind;
 use crate::keys;
 use crate::render::{BarStyle, MarginFill, RenderOptions, Renderer};
@@ -206,8 +206,12 @@ async fn run_inner(
         match cmd.command_type {
             // Silent here: the command loop re-applies every preamble Set
             // (idempotently) and owns the one user-facing warning per line.
-            TokenType::Set if !started => apply_setting(&mut settings, cmd, true),
-            TokenType::Env if !started => {
+            // The shell and its environment count wherever they appear, as in
+            // VHS.
+            TokenType::Set if !started || cmd.options == "Shell" => {
+                apply_setting(&mut settings, cmd, true);
+            }
+            TokenType::Env => {
                 spawn_env.push((cmd.options.clone(), cmd.args.clone()));
             }
             TokenType::Output => {
@@ -232,7 +236,7 @@ async fn run_inner(
                     return ExitKind::Runtime;
                 }
             }
-            TokenType::Set | TokenType::Env | TokenType::Hide | TokenType::Show => {}
+            TokenType::Set => {}
             _ => started = true,
         }
     }
@@ -393,47 +397,38 @@ impl Engine {
 
         // ---- Renderer + geometry (cols/rows derive from font metrics).
         let renderer = Renderer::new(settings.render.clone(), settings.theme.clone());
+        if let Some(name) = renderer.missing_font_family()
+            && !quiet
+        {
+            eprintln!(
+                "vhs-rs: warning: font {name:?} is not installed; using the built-in JetBrains Mono"
+            );
+        }
+        for (ext, _) in outputs {
+            require_ffmpeg(ext)?;
+        }
         let (cols, rows) = renderer.term_size();
         if cols < 10 || rows < 2 {
             return Err(format!(
-                "terminal too small: {cols}x{rows} cells (check Width/Height/Padding/FontSize)"
+                "terminal too small: {cols}x{rows} cells (check Width/Height/Columns/Rows/Padding/FontSize)"
+            ));
+        }
+        let (width, height) = (renderer.options().width, renderer.options().height);
+        if width.max(height) > usize::from(u16::MAX) {
+            return Err(format!(
+                "canvas too large: {width}x{height} pixels (at most {} per side)",
+                u16::MAX
             ));
         }
 
         // ---- Spawn the session with a pinned, deterministic environment.
         let argv = shell_argv(&settings.shell);
-        // C.UTF-8 is a glibc/musl locale; macOS doesn't ship it, and a locale
-        // that fails to resolve falls back to plain C — readline then mangles
-        // multibyte input, which surfaced as golden-tape timeouts on macOS CI.
-        let locale = if cfg!(target_os = "macos") {
-            "en_US.UTF-8"
-        } else {
-            "C.UTF-8"
-        };
-        let mut env = vec![
-            ("TERM".to_string(), "xterm-256color".to_string()),
-            ("PS1".to_string(), "> ".to_string()),
-            // Deliberately does NOT match the default WaitPattern (`>$`):
-            // bash's stock PS2 is "> ", so an unclosed quote would otherwise
-            // show a continuation prompt that `Wait` mistakes for "the
-            // prompt is back".
-            ("PS2".to_string(), "... ".to_string()),
-            ("PROMPT_COMMAND".to_string(), String::new()),
-            ("HISTFILE".to_string(), String::new()),
-            ("LANG".to_string(), locale.to_string()),
-            ("LC_ALL".to_string(), locale.to_string()),
-            // macOS bash 3.2 otherwise opens every interactive session with
-            // the "default shell is now zsh" banner, polluting the screen.
-            (
-                "BASH_SILENCE_DEPRECATION_WARNING".to_string(),
-                "1".to_string(),
-            ),
-            ("VHS_RS".to_string(), "1".to_string()),
-        ];
+        let mut env = terminal_env(&argv);
         env.extend(spawn_env);
 
-        let session = Session::spawn(&argv, &env, cols, rows)
+        let mut session = Session::spawn(&argv, &env, cols, rows)
             .map_err(|e| format!("failed to spawn {argv:?}: {e}"))?;
+        session.set_theme(initial_theme.clone());
         report.set_term(cols, rows, settings.shell.clone());
 
         // One owner for artifact bookkeeping: planned golden targets,
@@ -553,6 +548,29 @@ impl Engine {
         self.golden.record(&self.session.term().text());
     }
 
+    /// Waits briefly for output to stop changing.
+    pub(crate) async fn settle_output(&mut self) {
+        quiesce(
+            &mut self.session,
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        )
+        .await;
+        self.recorder.sync_events(&self.session);
+    }
+
+    /// The current screen text and cursor, as in `Screen` command detail.
+    pub(crate) fn screen(&mut self) -> serde_json::Value {
+        let _ = self.session.drain();
+        screen_detail(self.session.term())
+    }
+
+    /// The current screen as PNG bytes.
+    pub(crate) fn screenshot_png(&mut self) -> Vec<u8> {
+        let _ = self.session.drain();
+        png::png_bytes(self.renderer.render(&self.session.term().snapshot()))
+    }
+
     /// Failure forensics: dump exactly what the terminal showed.
     pub(crate) fn write_forensics(&mut self) {
         let _ = self.session.drain();
@@ -597,7 +615,7 @@ impl Engine {
                     let canvas = self.renderer.render(&self.session.term().snapshot());
                     png::write_png(Path::new(path), canvas).map(|_| ArtifactKind::Png)
                 }
-                ".gif" => {
+                ".gif" | ".mp4" | ".webm" | "/" => {
                     let spec = ReplaySpec {
                         max_fps: self.settings.max_fps,
                         playback_speed: self.settings.playback_speed,
@@ -610,18 +628,22 @@ impl Engine {
                     // the pre-Hide frame inherits the whole hidden span as
                     // its delay (VHS cuts hidden sections; so do we).
                     let events = crate::timeline::collapse_hidden(self.session.events());
-                    let result = replay::encode_gif(
-                        Path::new(path),
-                        &spec,
-                        &mut self.renderer,
-                        &events,
-                        (self.cols, self.rows),
-                    );
+                    let size = (self.cols, self.rows);
+                    let renderer = &mut self.renderer;
+                    let result = if ext == ".gif" {
+                        replay::encode_gif(Path::new(path), &spec, renderer, &events, size)
+                    } else {
+                        replay::encode_video(path, &spec, renderer, &events, size)
+                    };
                     // The replay leaves the renderer on the timeline's last
                     // theme; later renders (Output .png, forensics) must use
                     // the run's final theme.
                     self.renderer.set_theme(self.settings.theme.clone());
-                    result.map(|_| ArtifactKind::Gif)
+                    result.map(|()| match ext.as_str() {
+                        ".gif" => ArtifactKind::Gif,
+                        "/" => ArtifactKind::Frames,
+                        _ => ArtifactKind::Video,
+                    })
                 }
                 ".cast" => cast::write_cast(
                     Path::new(path),
@@ -877,16 +899,7 @@ async fn execute(
 
     match cmd.command_type {
         // Handled in the pre-pass.
-        Output | Require => Ok(None),
-        Env => {
-            if commands_started && !quiet {
-                eprintln!(
-                    "vhs-rs: warning: Env after commands started has no effect (line {})",
-                    cmd.token.line
-                );
-            }
-            Ok(None)
-        }
+        Output | Require | Env => Ok(None),
 
         Type => {
             let Resolved::TypeText { speed, text } = res else {
@@ -1136,12 +1149,24 @@ async fn execute(
         }
 
         Set => {
-            // Only runtime-mutable settings reach here (validate() enforces it,
-            // and the pre-pass already applied the preamble ones — reapplying
-            // is idempotent for those).
+            // The canvas is fixed once the terminal exists. VHS ignores these
+            // too, so its tapes rely on it.
+            if commands_started && !crate::parser::is_runtime_setting(&cmd.options) {
+                if !quiet && cmd.options != "Shell" {
+                    eprintln!(
+                        "vhs-rs: warning: Set {} on line {} ignored: it comes after commands; \
+                         move it to the top of the tape",
+                        cmd.options, cmd.token.line
+                    );
+                }
+                return Ok(None);
+            }
+            // The pre-pass already applied the preamble settings; reapplying
+            // is idempotent.
             apply_setting(settings, cmd, quiet);
             if cmd.options == "Theme" {
                 renderer.set_theme(settings.theme.clone());
+                session.set_theme(settings.theme.clone());
                 theme_timeline.push((session.elapsed(), settings.theme.clone()));
             }
             Ok(None)
@@ -1328,9 +1353,12 @@ pub(crate) fn apply_setting(settings: &mut Settings, cmd: &Command, quiet: bool)
     match cmd.options.as_str() {
         "Shell" => settings.shell = v.into(),
         "FontSize" => set_f32(&mut settings.render.font_size, "FontSize", v, &warn),
-        "FontFamily" => warn(format!(
-            "Set FontFamily {v}: vhs_rs uses the embedded JetBrains Mono; ignored"
-        )),
+        // Resolved when the renderer is built (Engine::spawn warns when the
+        // family isn't installed).
+        "FontFamily" => settings.render.font_family = Some(v.into()),
+        // Range-checked by validate().
+        "Columns" => settings.render.columns = v.parse().ok(),
+        "Rows" => settings.render.rows = v.parse().ok(),
         "Width" => set_usize(&mut settings.render.width, "Width", v, &warn),
         "Height" => set_usize(&mut settings.render.height, "Height", v, &warn),
         "Padding" => set_usize(&mut settings.render.padding, "Padding", v, &warn),
@@ -1439,7 +1467,48 @@ fn set_f32(target: &mut f32, name: &str, v: &str, warn: &dyn Fn(String)) {
     }
 }
 
-fn shell_argv(shell: &str) -> Vec<String> {
+/// The deterministic environment recorded shells run in: a plain prompt, no
+/// history file, UTF-8.
+pub(crate) fn terminal_env(argv: &[String]) -> Vec<(String, String)> {
+    // VHS's purple prompt, for the shells whose prompt syntax can hide it.
+    let prompt = match argv.first().map(String::as_str) {
+        Some("bash") => r"\[\e[38;2;90;86;224m\]> \[\e[0m\]",
+        Some("zsh") => "%F{#5B56E0}> %f",
+        _ => "> ",
+    };
+    // C.UTF-8 is a glibc/musl locale; macOS doesn't ship it, and a locale
+    // that fails to resolve falls back to plain C — readline then mangles
+    // multibyte input, which surfaced as golden-tape timeouts on macOS CI.
+    let locale = if cfg!(target_os = "macos") {
+        "en_US.UTF-8"
+    } else {
+        "C.UTF-8"
+    };
+    vec![
+        ("TERM".to_string(), "xterm-256color".to_string()),
+        // The renderer draws 24-bit color; programs only use it when told.
+        ("COLORTERM".to_string(), "truecolor".to_string()),
+        ("PS1".to_string(), prompt.to_string()),
+        // Deliberately does NOT match the default WaitPattern (`>$`):
+        // bash's stock PS2 is "> ", so an unclosed quote would otherwise
+        // show a continuation prompt that `Wait` mistakes for "the
+        // prompt is back".
+        ("PS2".to_string(), "... ".to_string()),
+        ("PROMPT_COMMAND".to_string(), String::new()),
+        ("HISTFILE".to_string(), String::new()),
+        ("LANG".to_string(), locale.to_string()),
+        ("LC_ALL".to_string(), locale.to_string()),
+        // macOS bash 3.2 otherwise opens every interactive session with
+        // the "default shell is now zsh" banner, polluting the screen.
+        (
+            "BASH_SILENCE_DEPRECATION_WARNING".to_string(),
+            "1".to_string(),
+        ),
+        ("VHS_RS".to_string(), "1".to_string()),
+    ]
+}
+
+pub(crate) fn shell_argv(shell: &str) -> Vec<String> {
     match shell {
         "bash" => vec![
             "bash".into(),
@@ -1452,6 +1521,16 @@ fn shell_argv(shell: &str) -> Vec<String> {
         "fish" => vec!["fish".into(), "--no-config".into(), "-i".into()],
         custom => custom.split_whitespace().map(String::from).collect(),
     }
+}
+
+/// Fails early, before a tape runs, when an output needs a missing ffmpeg.
+pub(crate) fn require_ffmpeg(ext: &str) -> Result<(), String> {
+    if video::needs_ffmpeg(ext) && which("ffmpeg", None).is_none() {
+        return Err(format!(
+            "{ext} output needs ffmpeg, which is not on PATH; install it or use .gif"
+        ));
+    }
+    Ok(())
 }
 
 /// Finds `bin` on `env_path` (the child's `Env PATH` override) or the
