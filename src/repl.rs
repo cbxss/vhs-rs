@@ -490,10 +490,7 @@ async fn ensure_engine(state: &mut ReplState<'_>, out: &mut impl Write) -> Resul
         Ok(WaitOutcome::ChildExited) => {
             return Err(StepFailure::runtime_reason(
                 "child_exited",
-                format!(
-                    "shell {:?} exited before the repl started (bad Set Shell?)",
-                    engine.argv()
-                ),
+                engine.early_exit_message("repl"),
             ));
         }
         Ok(WaitOutcome::TimedOut) if !state.quiet => {

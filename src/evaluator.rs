@@ -274,14 +274,7 @@ async fn run_inner(
             return ExitKind::Runtime;
         }
         Some(Ok(WaitOutcome::ChildExited)) => {
-            report.set_failure(
-                None,
-                "child_exited",
-                format!(
-                    "shell {:?} exited before the tape started (bad Set Shell?)",
-                    engine.argv
-                ),
-            );
+            report.set_failure(None, "child_exited", engine.early_exit_message("tape"));
             return ExitKind::Runtime;
         }
         Some(Ok(WaitOutcome::TimedOut)) | Some(Err(_)) if !quiet => {
@@ -360,6 +353,8 @@ pub(crate) struct Engine {
     /// Theme at spawn time (GIF replays start here).
     initial_theme: Theme,
     argv: Vec<String>,
+    /// Whether the shell exists on the PATH it was started with.
+    shell_found: bool,
     cols: usize,
     rows: usize,
     clipboard: String,
@@ -425,6 +420,8 @@ impl Engine {
         let argv = shell_argv(&settings.shell);
         let mut env = terminal_env(&argv);
         env.extend(spawn_env);
+        let path = env.iter().rev().find(|(k, _)| k == "PATH");
+        let shell_found = which(&argv[0], path.map(|(_, v)| v.as_str())).is_some();
 
         let mut session = Session::spawn(&argv, &env, cols, rows)
             .map_err(|e| format!("failed to spawn {argv:?}: {e}"))?;
@@ -457,6 +454,7 @@ impl Engine {
             renderer,
             initial_theme,
             argv,
+            shell_found,
             cols,
             rows,
             clipboard: String::new(),
@@ -688,8 +686,14 @@ impl Engine {
         self.registry.drain_into(report);
     }
 
-    pub(crate) fn argv(&self) -> &[String] {
-        &self.argv
+    /// Why there is no shell to run the `what` (tape or repl) in.
+    pub(crate) fn early_exit_message(&self, what: &str) -> String {
+        if self.shell_found {
+            format!("shell {:?} exited before the {what} started", self.argv)
+        } else {
+            let shell = &self.argv[0];
+            format!("shell {shell} is not installed; install it or change Set Shell")
+        }
     }
 
     pub(crate) fn term_info(&self) -> (usize, usize, String) {

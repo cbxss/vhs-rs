@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A tape whose `Set Shell` isn't installed now says so.
+- `install.sh` no longer fails when the GitHub API limit is used up, as on shared CI machines.
+
 ## 0.4.0 (2026-12-25)
 
 ### Added

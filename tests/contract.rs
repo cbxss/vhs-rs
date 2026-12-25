@@ -174,6 +174,10 @@ fn broken_shell_is_child_exited_not_success() {
         "a dead shell must not exit 0; report: {r}"
     );
     assert_eq!(r["failure"]["reason"], "child_exited");
+    assert_eq!(
+        r["failure"]["message"],
+        "shell definitely-not-a-shell-xyz is not installed; install it or change Set Shell"
+    );
 }
 
 #[test]
