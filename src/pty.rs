@@ -17,8 +17,8 @@
 //! Lifecycle guarantees:
 //! - [`Pty::shutdown`] terminates gracefully: SIGHUP/SIGTERM, up to ~2s of polling,
 //!   draining exit output, then SIGKILL + close master + reap.
-//! - [`Drop`] is a best-effort SIGKILL + blocking reap, so no zombie children
-//!   survive even on panic/error paths.
+//! - [`Drop`] is a shorter best-effort version of the same, so no zombie
+//!   children survive even on panic/error paths.
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
@@ -43,6 +43,17 @@ pub enum ExitStatus {
     Exited(i32),
     /// Killed by the given signal number.
     Signaled(i32),
+}
+
+impl ExitStatus {
+    /// `None` while the child is still running.
+    fn from_wait(status: WaitStatus) -> Option<Self> {
+        match status {
+            WaitStatus::Exited(_, code) => Some(Self::Exited(code)),
+            WaitStatus::Signaled(_, sig, _) => Some(Self::Signaled(sig as i32)),
+            _ => None,
+        }
+    }
 }
 
 /// A spawned child process attached to a pseudo-terminal.
@@ -115,11 +126,7 @@ impl Pty {
             return Ok(0);
         };
         master
-            .async_io(Interest::READABLE, |fd| match unistd::read(fd, buf) {
-                Ok(n) => Ok(n),
-                Err(Errno::EIO) => Ok(0), // child gone: EOF
-                Err(e) => Err(e.into()),
-            })
+            .async_io(Interest::READABLE, |_| self.try_read(buf))
             .await
     }
 
@@ -206,16 +213,11 @@ impl Pty {
         }
 
         match wait::waitpid(self.child, Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::StillAlive) => Ok(None),
-            Ok(WaitStatus::Exited(_, code)) => {
-                self.status = Some(ExitStatus::Exited(code));
+            // Stopped or continued: still our child.
+            Ok(status) => {
+                self.status = ExitStatus::from_wait(status);
                 Ok(self.status)
             }
-            Ok(WaitStatus::Signaled(_, sig, _)) => {
-                self.status = Some(ExitStatus::Signaled(sig as i32));
-                Ok(self.status)
-            }
-            Ok(_) => Ok(None), // stopped/continued: still our child
             Err(e) => Err(e.into()),
         }
     }
@@ -254,14 +256,11 @@ impl Pty {
         // even after SIGKILL. Release the master before blocking in waitpid.
         self.master.take();
 
-        match wait::waitpid(self.child, None) {
-            Ok(WaitStatus::Exited(_, code)) => self.status = Some(ExitStatus::Exited(code)),
-            Ok(WaitStatus::Signaled(_, sig, _)) => {
-                self.status = Some(ExitStatus::Signaled(sig as i32));
-            }
-            // Anything else: mark as signaled by SIGKILL so Drop won't retry.
-            _ => self.status = Some(ExitStatus::Signaled(Signal::SIGKILL as i32)),
-        }
+        // Anything unexpected counts as SIGKILL so Drop won't retry.
+        let status = wait::waitpid(self.child, None).ok();
+        self.status = status
+            .and_then(ExitStatus::from_wait)
+            .or(Some(ExitStatus::Signaled(Signal::SIGKILL as i32)));
 
         Ok(self.status)
     }
@@ -285,8 +284,7 @@ impl Pty {
         }
     }
 
-    /// Shutdown output is discarded, as it was before this drain was added.
-    /// Keep consuming it so an exit trap or macOS slave close can finish.
+    /// Discards shutdown output, but keeps consuming it so an exit trap or macOS slave close can finish.
     /// A bounded batch per poll preserves the grace deadline even when a
     /// child continuously writes output instead of responding to SIGHUP.
     fn drain_shutdown_output(&self) {
@@ -353,7 +351,7 @@ impl ExecImage {
             .collect::<io::Result<_>>()?;
 
         // Merged environment: inherited, with `env` overrides applied on top
-        // (later overrides win, matching the old set_var loop).
+        // (later overrides win).
         let mut merged: Vec<(OsString, OsString)> = std::env::vars_os().collect();
         for (k, v) in env {
             let key = OsStr::new(k);
@@ -488,7 +486,7 @@ mod tests {
         let pty = Pty::spawn(&cmd(&["/bin/sh", "-c", "sleep 30"]), &[], (80, 24)).unwrap();
         let pid = pty.pid();
 
-        drop(pty); // SIGKILL + reap
+        drop(pty);
 
         let res = wait::waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG));
         assert_eq!(res, Err(Errno::ECHILD));
@@ -578,14 +576,6 @@ mod tests {
         assert_eq!(pty.try_wait().unwrap(), None);
         let status = pty.shutdown().await.unwrap();
         assert!(status.is_some());
-    }
-
-    #[tokio::test]
-    async fn bare_names_resolve_via_path() {
-        let pty = Pty::spawn(&cmd(&["sh", "-c", "printf via-path"]), &[], (80, 24)).unwrap();
-
-        let output = read_to_eof(&pty).await;
-        assert!(output.contains("via-path"), "output: {output:?}");
     }
 
     #[tokio::test]

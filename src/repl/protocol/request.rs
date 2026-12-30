@@ -1,6 +1,9 @@
 //! Typed requests and validation before execution.
 
 use crate::command::Command;
+use crate::keys::keypress_bytes;
+use crate::parser::SUPPORTED_OUTPUTS;
+use crate::resolve::Scope;
 use crate::token::{Token, TokenType};
 use serde::Deserialize;
 
@@ -24,12 +27,12 @@ pub(in crate::repl) enum Operation {
     },
     Wait {
         pattern: Option<String>,
-        scope: Option<MatchScope>,
+        scope: Option<Scope>,
         timeout_ms: Option<u32>,
     },
     Assert {
         pattern: String,
-        scope: Option<MatchScope>,
+        scope: Option<Scope>,
         timeout_ms: Option<u32>,
     },
     Screen,
@@ -46,13 +49,6 @@ pub(in crate::repl) enum Operation {
         settings: Configuration,
     },
     Close,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(in crate::repl) enum MatchScope {
-    Line,
-    Screen,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -110,32 +106,15 @@ pub(in crate::repl) fn commands(op: Operation) -> Result<Vec<Command>, String> {
                 return Err("invalid key or chord".into());
             }
             let mut cmd = parsed.remove(0);
-            if !matches!(
-                cmd.command_type,
-                Enter
-                    | Space
-                    | Backspace
-                    | Delete
-                    | Insert
-                    | Escape
-                    | Tab
-                    | Down
-                    | Left
-                    | Right
-                    | Up
-                    | PageUp
-                    | PageDown
-                    | Home
-                    | End
-                    | ScrollUp
-                    | ScrollDown
-                    | Ctrl
-                    | Alt
-                    | Shift
-            ) {
+            let kind = cmd.command_type;
+            let chord = matches!(kind, Ctrl | Alt | Shift);
+            if !chord
+                && !matches!(kind, ScrollUp | ScrollDown)
+                && keypress_bytes(kind, false).is_none()
+            {
                 return Err("expected a key or chord".into());
             }
-            if matches!(cmd.command_type, Ctrl | Alt | Shift) {
+            if chord {
                 if count.unwrap_or(1) != 1 {
                     return Err("chords do not support count".into());
                 }
@@ -150,9 +129,9 @@ pub(in crate::repl) fn commands(op: Operation) -> Result<Vec<Command>, String> {
             timeout_ms,
         } => {
             let scope = scope.unwrap_or(if pattern.is_some() {
-                MatchScope::Screen
+                Scope::Screen
             } else {
-                MatchScope::Line
+                Scope::Line
             });
             match_command(Wait, pattern, scope, timeout_ms)?
         }
@@ -163,7 +142,7 @@ pub(in crate::repl) fn commands(op: Operation) -> Result<Vec<Command>, String> {
         } => match_command(
             Assert,
             Some(pattern),
-            scope.unwrap_or(MatchScope::Screen),
+            scope.unwrap_or(Scope::Screen),
             timeout_ms,
         )?,
         Operation::Screen => command(Screen, Default::default(), Default::default()),
@@ -174,17 +153,11 @@ pub(in crate::repl) fn commands(op: Operation) -> Result<Vec<Command>, String> {
             if cmd.args.ends_with('/') {
                 return Ok(vec![cmd]); // PNG frame directory
             }
-            let ext = std::path::Path::new(&cmd.args)
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            if !matches!(
-                ext,
-                "gif" | "mp4" | "webm" | "png" | "txt" | "ascii" | "test" | "cast" | "jsonl"
-            ) {
+            let ext = std::path::Path::new(&cmd.args).extension();
+            cmd.options = format!(".{}", ext.unwrap_or_default().to_string_lossy());
+            if !SUPPORTED_OUTPUTS.contains(&cmd.options.as_str()) {
                 return Err("unsupported output extension".into());
             }
-            cmd.options = format!(".{ext}");
             cmd
         }
         Operation::Configure { settings } => return configuration(settings),
@@ -203,16 +176,13 @@ fn path_command(kind: TokenType, path: String) -> Result<Command, String> {
 fn match_command(
     kind: TokenType,
     pattern: Option<String>,
-    scope: MatchScope,
+    scope: Scope,
     timeout: Option<u32>,
 ) -> Result<Command, String> {
     if let Some(pattern) = &pattern {
         regex::Regex::new(pattern).map_err(|e| e.to_string())?;
     }
-    let scope = match scope {
-        MatchScope::Line => "Line",
-        MatchScope::Screen => "Screen",
-    };
+    let scope = scope.name();
     let args = pattern.map_or_else(|| scope.into(), |p| format!("{scope} {p}"));
     Ok(command(kind, args, duration(timeout)))
 }

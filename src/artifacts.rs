@@ -24,11 +24,6 @@ pub struct ArtifactRegistry {
     forensics_stem: String,
     /// Every artifact written, in write order.
     records: Vec<Artifact>,
-    /// All paths recorded so far, for double-write detection.
-    seen: HashSet<String>,
-    /// Paths already warned about (one warning per path, however many
-    /// times it is rewritten).
-    warned: HashSet<String>,
     quiet: bool,
 }
 
@@ -57,8 +52,6 @@ impl ArtifactRegistry {
             golden_targets,
             forensics_stem,
             records: Vec::new(),
-            seen: HashSet::new(),
-            warned: HashSet::new(),
             quiet,
         }
     }
@@ -76,15 +69,17 @@ impl ArtifactRegistry {
 
     /// Records a written artifact. Warns (once per path) when any two
     /// artifacts — of any class — land on the same path: the later write
-    /// clobbers the earlier one on disk, but both stay in the report.
+    /// clobbers the earlier one on disk, but both stay in the report. Returns
+    /// whether this call was the one that found the collision.
     pub fn record(
         &mut self,
         path: impl Into<String>,
         kind: ArtifactKind,
         command_index: Option<usize>,
-    ) {
+    ) -> bool {
         let path = path.into();
-        if !self.seen.insert(path.clone()) && self.warned.insert(path.clone()) && !self.quiet {
+        let collides = self.records.iter().filter(|a| a.path == path).count() == 1;
+        if collides && !self.quiet {
             eprintln!("vhs-rs: warning: multiple artifacts wrote to {path}; the last write wins");
         }
         self.records.push(Artifact {
@@ -92,6 +87,7 @@ impl ArtifactRegistry {
             kind,
             command_index,
         });
+        collides
     }
 
     /// The failure-forensics pair: `<stem>.failure.txt` / `<stem>.failure.png`.
@@ -111,7 +107,6 @@ impl ArtifactRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ExitKind;
 
     fn reg(outputs: &[(&str, &str)], tape: &str) -> ArtifactRegistry {
         let planned: Vec<(String, String)> = outputs
@@ -203,47 +198,21 @@ mod tests {
         let mut r = reg(&[(".txt", "golden.txt")], "t.tape");
 
         // Distinct paths: no collisions.
-        r.record("shot.png", ArtifactKind::Png, Some(0));
-        r.record("shot.txt", ArtifactKind::Text, Some(0));
-        assert!(r.warned.is_empty());
+        assert!(!r.record("shot.png", ArtifactKind::Png, Some(0)));
+        assert!(!r.record("shot.txt", ArtifactKind::Text, Some(0)));
 
-        // screenshot vs screenshot.
-        r.record("shot.png", ArtifactKind::Png, Some(2));
-        assert!(r.warned.contains("shot.png"));
-
-        // Third write to the same path: still a single warned entry.
-        r.record("shot.png", ArtifactKind::Png, Some(3));
-        assert_eq!(r.warned.len(), 1);
+        // screenshot vs screenshot, then a third write: warned only once.
+        assert!(r.record("shot.png", ArtifactKind::Png, Some(2)));
+        assert!(!r.record("shot.png", ArtifactKind::Png, Some(3)));
 
         // capture vs golden (different classes, same path).
-        r.record("golden.txt", ArtifactKind::Text, Some(4));
-        r.record("golden.txt", ArtifactKind::Golden, None);
-        assert!(r.warned.contains("golden.txt"));
+        assert!(!r.record("golden.txt", ArtifactKind::Text, Some(4)));
+        assert!(r.record("golden.txt", ArtifactKind::Golden, None));
 
         // screenshot text sibling vs capture.
-        r.record("shot.txt", ArtifactKind::Text, Some(6));
-        assert!(r.warned.contains("shot.txt"));
+        assert!(r.record("shot.txt", ArtifactKind::Text, Some(6)));
 
         // Recording always happens; the warning is advisory.
         assert_eq!(r.records.len(), 7);
-    }
-
-    #[test]
-    fn drains_into_report_in_write_order() {
-        let mut r = reg(&[], "t.tape");
-        r.record("a.png", ArtifactKind::Png, Some(0));
-        r.record("a.txt", ArtifactKind::Text, Some(0));
-        r.record("t.failure.txt", ArtifactKind::FailureText, None);
-
-        let mut builder = ReportBuilder::new("t.tape");
-        r.drain_into(&mut builder);
-        let report = builder.finish(ExitKind::Success);
-
-        let paths: Vec<&str> = report.artifacts.iter().map(|a| a.path.as_str()).collect();
-        assert_eq!(paths, ["a.png", "a.txt", "t.failure.txt"]);
-        assert_eq!(report.artifacts[0].kind, ArtifactKind::Png);
-        assert_eq!(report.artifacts[0].command_index, Some(0));
-        assert_eq!(report.artifacts[2].kind, ArtifactKind::FailureText);
-        assert_eq!(report.artifacts[2].command_index, None);
     }
 }

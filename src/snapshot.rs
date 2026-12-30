@@ -92,7 +92,7 @@ impl GridSnapshot {
     }
 }
 
-/// One recorded session event, timestamped relative to session start.
+/// What happened in a session event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEventKind {
     /// Decoded UTF-8 output from the child (already boundary-safe).

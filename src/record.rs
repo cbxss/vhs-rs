@@ -16,18 +16,20 @@ use std::time::Duration;
 
 use nix::libc;
 use nix::sys::termios::{self, SetArg, Termios};
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::cmd_render::{self, Loaded};
+use crate::cli::parse_timeout;
+use crate::cmd_render;
 use crate::error::ExitKind;
 use crate::evaluator::{shell_argv, terminal_env};
 use crate::render::{BarStyle, MarginFill, RenderOptions};
+use crate::repl::wait_deadline;
 use crate::session::Session;
 use crate::snapshot::{Cell, Color, GridSnapshot, SessionEvent, SessionEventKind};
-use crate::theme::{Rgb, Theme};
-use crate::timeline::{self, TIMELINE_VERSION, TimelineHeader, TimelineWriter};
+use crate::theme::{self, Rgb, Theme};
+use crate::timeline::{self, Timeline, TimelineHeader, TimelineWriter};
 
 /// Redraw at most this often.
 const FRAME: Duration = Duration::from_millis(16);
@@ -35,20 +37,41 @@ const FRAME: Duration = Duration::from_millis(16);
 const END_HOLD: Duration = Duration::from_secs(2);
 const MIN_SIZE: (usize, usize) = (20, 5);
 
-/// Everything `vhs-rs record` was asked to do (mirrors the CLI flags).
-#[derive(Debug)]
+/// `vhs-rs record`'s command line.
+#[derive(Debug, clap::Args)]
 pub struct RecordRequest {
+    /// File to write; the extension picks the format (.gif, .mp4, .webm, .cast,
+    /// ...). An existing file is replaced. Video needs ffmpeg
+    #[arg(default_value = "demo.gif")]
     pub output: String,
+
+    /// Width in characters (at most your window's)
+    #[arg(long, default_value_t = 80)]
     pub columns: usize,
+
+    /// Height in lines (at most your window's)
+    #[arg(long, default_value_t = 24)]
     pub rows: usize,
+
+    /// Colors: builtin theme name or inline JSON
+    #[arg(long, default_value = "Catppuccin Mocha")]
     pub theme: String,
-    /// Longest pause kept.
+
+    /// Shorten pauses longer than this
+    #[arg(long, value_parser = parse_timeout, value_name = "DURATION", default_value = "2s")]
     pub idle_limit: Duration,
-    /// Use the login shell with its own configuration and prompt.
+
+    /// Use your own shell setup and prompt instead of a plain one
+    #[arg(long)]
     pub my_shell: bool,
-    /// Also keep the recording here, for `vhs-rs render`.
+
+    /// Also keep the recording as a .jsonl, to restyle later with `render`.
+    /// It holds everything that was on screen, so check it before sharing
+    #[arg(long, value_name = "PATH")]
     pub save: Option<String>,
-    /// Record this program instead of a shell.
+
+    /// Record this program instead of a shell: `vhs-rs record -- htop`
+    #[arg(last = true)]
     pub command: Vec<String>,
 }
 
@@ -64,11 +87,7 @@ pub fn record(req: &RecordRequest) -> i32 {
     let events = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .and_then(|rt| {
-            let events = rt.block_on(capture(req, &theme, size));
-            rt.shutdown_background();
-            events
-        });
+        .and_then(|rt| rt.block_on(capture(req, &theme, size)));
     match events {
         Ok(events) => finish(req, theme, size, &events),
         Err(e) => {
@@ -87,8 +106,8 @@ fn prepare(req: &RecordRequest) -> Result<(Theme, (usize, usize)), (ExitKind, St
     {
         return Err(usage(format!("--save {save}: the name must end in .jsonl")));
     }
-    let theme = cmd_render::parse_theme(&req.theme)
-        .ok_or_else(|| usage(format!("unknown theme {:?}", req.theme)))?;
+    let theme =
+        theme::parse(&req.theme).ok_or_else(|| usage(format!("unknown theme {:?}", req.theme)))?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(usage(
             "record needs an interactive terminal; use a tape to record from a script".into(),
@@ -129,10 +148,8 @@ async fn capture(
     let mut session = Session::spawn(&argv, &env, cols, rows)?;
     session.set_theme(theme.clone());
     let mut resized = signal(SignalKind::window_change())?;
-    let mut ended = [
-        signal(SignalKind::terminate())?,
-        signal(SignalKind::hangup())?,
-    ];
+    let mut terminated = signal(SignalKind::terminate())?;
+    let mut hung_up = signal(SignalKind::hangup())?;
     let mut line = TypedLine::default();
     let hint = if req.command.is_empty() {
         "type exit to finish"
@@ -145,7 +162,6 @@ async fn capture(
     let mut next_draw = Some(Instant::now());
 
     while !session.exited() {
-        let [term, hup] = &mut ended;
         tokio::select! {
             bytes = input.recv(), if input_open => match bytes {
                 Some(bytes) => {
@@ -159,40 +175,27 @@ async fn capture(
                     next_draw = Some(screen.last_draw + FRAME);
                 }
             }
-            () = sleep_until(next_draw) => {
+            () = wait_deadline(next_draw) => {
                 next_draw = None;
                 screen.draw(&session.term().snapshot(), session.input_modes())?;
             }
             _ = resized.recv() => {
-                screen.invalidate();
+                screen.drawn = None;
                 next_draw = Some(Instant::now());
             }
-            () = either(term, hup) => break,
+            _ = terminated.recv() => break,
+            _ = hung_up.recv() => break,
         }
     }
     drop(screen);
     let _ = session.shutdown().await;
 
     let end = if req.command.is_empty() {
-        line.exit_started()
+        line.exit
     } else {
         None
     };
     Ok(trim(session.events(), end, req.idle_limit))
-}
-
-async fn sleep_until(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn either(a: &mut Signal, b: &mut Signal) {
-    tokio::select! {
-        _ = a.recv() => {}
-        _ = b.recv() => {}
-    }
 }
 
 /// A plain thread: making the shared terminal nonblocking would affect the
@@ -219,19 +222,8 @@ fn finish(
     events: &[SessionEvent],
 ) -> i32 {
     let render = style(&theme);
-    let header = TimelineHeader {
-        version: TIMELINE_VERSION,
-        cols,
-        rows,
-        shell: std::env::var("SHELL").unwrap_or_default(),
-        tape: None,
-        theme: theme.clone(),
-        render: render.clone(),
-        cursor_blink: true,
-        max_fps: 50.0,
-        playback_speed: 1.0,
-        loop_offset: None,
-    };
+    let mut header = TimelineHeader::plain(cols, rows, theme, render);
+    header.shell = std::env::var("SHELL").unwrap_or_default();
     let mut code = ExitKind::Success as i32;
     if let Some(path) = &req.save {
         match save(path, &header, events) {
@@ -245,22 +237,19 @@ fn finish(
         }
     }
 
-    let loaded = Loaded {
-        cols,
-        rows,
-        render,
-        theme,
+    // The shell stays out of a .cast: it may not be what was recorded.
+    let timeline = Timeline {
+        header: TimelineHeader {
+            shell: String::new(),
+            ..header.clone()
+        },
+        events: Vec::new(),
         theme_timeline: Vec::new(),
-        cursor_blink: true,
-        max_fps: header.max_fps,
-        playback_speed: 1.0,
-        loop_offset: None,
-        shell: None,
-        events: events.to_vec(),
-        warning_list: Vec::new(),
+        markers: Vec::new(),
+        warnings: Vec::new(),
     };
     let rendered =
-        cmd_render::write_outputs(&loaded, events, std::slice::from_ref(&req.output), false);
+        cmd_render::write_outputs(&timeline, events, std::slice::from_ref(&req.output), false);
     if rendered == ExitKind::Success {
         return code;
     }
@@ -333,14 +322,13 @@ impl TypedLine {
                 b'\r' | b'\n' | 0x04 => {
                     let start = self.keys.first().map_or(now, |k| k.1);
                     let text: Vec<u8> = self.keys.drain(..).map(|k| k.0).collect();
-                    let exits = match text.trim_ascii() {
+                    self.exit = match text.trim_ascii() {
                         // Ctrl+D also leaves other programs, reached by keys
                         // that aren't part of a command line.
                         _ if b == 0x04 => Some(now),
                         b"exit" | b"logout" => Some(start),
                         _ => None,
                     };
-                    self.exit = exits;
                 }
                 0x7f | 0x08 => {
                     self.keys.pop();
@@ -350,10 +338,6 @@ impl TypedLine {
                 _ => {}
             }
         }
-    }
-
-    fn exit_started(&self) -> Option<Duration> {
-        self.exit
     }
 }
 
@@ -396,10 +380,6 @@ impl Screen {
         // disturb the next row.
         write_out("\x1b[?1049h\x1b[?7l\x1b[2J")?;
         Ok(screen)
-    }
-
-    fn invalidate(&mut self) {
-        self.drawn = None;
     }
 
     /// Draws the rows that changed, and mirrors the input modes (arrow key
@@ -524,7 +504,7 @@ mod tests {
         for (i, b) in keys.iter().enumerate() {
             line.push(&[*b], ms(10 * (i as u64 + 1)));
         }
-        line.exit_started()
+        line.exit
     }
 
     #[test]

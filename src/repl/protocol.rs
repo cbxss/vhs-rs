@@ -60,6 +60,34 @@ fn failure(id: Value, reason: &str, message: impl Into<String>) -> Value {
     json!({"kind":"result", "id":id, "status":"failed", "failure":{"reason":reason,"message":message.into()}})
 }
 
+fn invalid(id: Value, message: impl Into<String>) -> Value {
+    failure(id, "invalid_request", message)
+}
+
+/// A request ready to execute: its ID, and what to run (`None` to close).
+type Prepared = (Value, Option<(Vec<Command>, Vec<Resolved>)>);
+
+/// Validates one line of input; `Err` is the response to send.
+fn prepare(line: &str, last_id: &mut u64, spawned: bool) -> Result<Prepared, Value> {
+    let raw: Value = serde_json::from_str(line).map_err(|e| invalid(Value::Null, e.to_string()))?;
+    let id = raw.get("id").cloned().unwrap_or(Value::Null);
+    let request: Request =
+        serde_json::from_value(raw).map_err(|e| invalid(id.clone(), e.to_string()))?;
+    if request.id <= *last_id || request.id > MAX_ID {
+        return Err(invalid(id, "IDs must be increasing positive safe integers"));
+    }
+    *last_id = request.id;
+    if matches!(request.command, Operation::Close) {
+        return Ok((id, None));
+    }
+    if matches!(request.command, Operation::Configure { .. }) && spawned {
+        return Err(invalid(id, "configure must precede session actions"));
+    }
+    let cmds = commands(request.command).map_err(|e| invalid(id.clone(), e))?;
+    let resolved = resolve_commands(&cmds).map_err(|e| invalid(id.clone(), e))?;
+    Ok((id, Some((cmds, resolved))))
+}
+
 pub(super) async fn run(req: &ReplRequest) -> i32 {
     let mut out = std::io::stdout().lock();
     if !write_json_line(
@@ -68,7 +96,7 @@ pub(super) async fn run(req: &ReplRequest) -> i32 {
     ) {
         return 4;
     }
-    let mut state = ReplState::new(req);
+    let mut state = ReplState::new(req.strict, req.quiet, req.record.as_deref());
     let (mut lines, mut gone) = input();
     let mut sigterm = signal(SignalKind::terminate()).ok();
     let mut sigint = signal(SignalKind::interrupt()).ok();
@@ -88,110 +116,52 @@ pub(super) async fn run(req: &ReplRequest) -> i32 {
             Next::Line(Some(Ok(line))) => line,
             Next::Pty(Ok(_)) => continue,
             Next::Line(None) => {
-                stop(&mut state, "interrupted", "client disconnected");
+                state.stop("interrupted", "client disconnected");
                 break;
             }
             Next::Line(Some(Err(e))) => {
                 write_json_line(&mut out, &failure(Value::Null, "protocol_error", &e));
-                stop(&mut state, "protocol_error", &e);
+                state.stop("protocol_error", &e);
                 break;
             }
             Next::Pty(Err(e)) => {
-                stop(&mut state, "runtime_error", &e.to_string());
+                state.stop("runtime_error", e.to_string());
                 break;
             }
             Next::Timeout => {
-                stop(&mut state, "run_timeout", "session timeout");
+                state.stop("run_timeout", "session timeout");
                 break;
             }
             Next::Signal(sig) => {
-                stop(&mut state, "interrupted", sig);
+                state.stop("interrupted", sig);
                 break;
             }
         };
-        let raw: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(e) => {
-                if !write_json_line(
-                    &mut out,
-                    &failure(Value::Null, "invalid_request", e.to_string()),
-                ) {
+        let (id, work) = match prepare(&line, &mut last_id, state.engine.is_some()) {
+            Ok(prepared) => prepared,
+            Err(response) => {
+                if !write_json_line(&mut out, &response) {
                     return 4;
                 }
                 continue;
             }
         };
-        let id = raw.get("id").cloned().unwrap_or(Value::Null);
-        let request: Request = match serde_json::from_value(raw) {
-            Ok(request) => request,
-            Err(e) => {
-                if !write_json_line(&mut out, &failure(id, "invalid_request", e.to_string())) {
-                    return 4;
-                }
-                continue;
-            }
-        };
-        if request.id <= last_id || request.id > MAX_ID {
-            if !write_json_line(
-                &mut out,
-                &failure(
-                    id,
-                    "invalid_request",
-                    "IDs must be increasing positive safe integers",
-                ),
-            ) {
-                return 4;
-            }
-            continue;
-        }
-        last_id = request.id;
-        if matches!(request.command, Operation::Close) {
-            close_id = Some(request.id);
+        let Some((cmds, resolved)) = work else {
+            close_id = Some(id);
             break;
-        }
-        if matches!(request.command, Operation::Configure { .. }) && state.engine.is_some() {
-            if !write_json_line(
-                &mut out,
-                &failure(
-                    id,
-                    "invalid_request",
-                    "configure must precede session actions",
-                ),
-            ) {
-                return 4;
-            }
-            continue;
-        }
-        let cmds = match commands(request.command) {
-            Ok(cmds) => cmds,
-            Err(e) => {
-                if !write_json_line(&mut out, &failure(id, "invalid_request", e)) {
-                    return 4;
-                }
-                continue;
-            }
-        };
-        let resolved = match resolve_commands(&cmds) {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                if !write_json_line(&mut out, &failure(id, "invalid_request", e)) {
-                    return 4;
-                }
-                continue;
-            }
         };
         let mut events = Vec::new();
         let mut interrupted = None;
         for (cmd, res) in cmds.iter().zip(&resolved) {
             let outcome = tokio::select! {
-                result = handle_command(&mut state, &mut events, 1, cmd, res, deadline) => { if result.is_none() { Some(("protocol_error", "could not encode command result")) } else { None } },
+                _ = handle_command(&mut state, &mut events, 1, cmd, res, deadline) => None,
                 _ = departed(&mut gone) => Some(("interrupted", "client disconnected")),
                 _ = recv_signal(&mut sigterm) => Some(("interrupted", "SIGTERM")),
                 _ = recv_signal(&mut sigint) => Some(("interrupted", "SIGINT")),
                 _ = wait_deadline(deadline), if deadline.is_some() => Some(("run_timeout", "session timeout")),
             };
             if let Some((reason, message)) = outcome {
-                stop(&mut state, reason, message);
+                state.stop(reason, message);
                 interrupted = Some(failure(id.clone(), reason, message));
                 break;
             }
@@ -199,17 +169,9 @@ pub(super) async fn run(req: &ReplRequest) -> i32 {
                 break;
             }
         }
-        let response = match interrupted {
-            Some(response) => response,
-            None => match command_result(id.clone(), &events) {
-                Ok(response) => response,
-                Err(error) => {
-                    stop(&mut state, "protocol_error", &error.to_string());
-                    failure(id, "protocol_error", error.to_string())
-                }
-            },
-        };
+        let response = interrupted.unwrap_or_else(|| command_result(id, &events));
         if !write_json_line(&mut out, &response) {
+            state.write_forensics();
             return 4;
         }
         if state.exit != ExitKind::Success {
@@ -217,22 +179,10 @@ pub(super) async fn run(req: &ReplRequest) -> i32 {
         }
     }
     if let Some(id) = close_id {
-        let mut bytes = Vec::new();
-        let code = finish(state, &mut bytes).await;
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(report) => {
-                let response = json!({"kind":"result","id":id,"status":if code == 0 {"ok"} else {"failed"},"failure":report.get("failure"),"report":report});
-                if !write_json_line(&mut out, &response) {
-                    return 4;
-                }
-            }
-            Err(e) => {
-                write_json_line(
-                    &mut out,
-                    &failure(json!(id), "protocol_error", e.to_string()),
-                );
-                return 4;
-            }
+        let (code, report) = finalize(state).await;
+        let response = json!({"kind":"result","id":id,"status":if code == 0 {"ok"} else {"failed"},"failure":report.get("failure"),"report":report});
+        if !write_json_line(&mut out, &response) {
+            return 4;
         }
         code
     } else {
@@ -240,17 +190,13 @@ pub(super) async fn run(req: &ReplRequest) -> i32 {
     }
 }
 
-fn stop(state: &mut ReplState<'_>, reason: &str, message: &str) {
-    state.exit = ExitKind::Runtime;
-    state.report.set_failure(None, reason, message);
-}
-
-pub(super) fn command_result(id: Value, events: &[u8]) -> Result<Value, serde_json::Error> {
-    let records = events
+/// Folds the response lines one request produced into its result.
+pub(super) fn command_result(id: Value, events: &[u8]) -> Value {
+    let records: Vec<Value> = events
         .split(|b| *b == b'\n')
         .filter(|s| !s.is_empty())
-        .map(serde_json::from_slice::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|line| serde_json::from_slice(line).expect("written by write_json_line"))
+        .collect();
     let mut response = json!({"kind":"result","id":id,"status":"ok","events":records});
     if let Some(failed) = records.iter().find(|e| e["status"] == "failed") {
         response["status"] = "failed".into();
@@ -261,5 +207,5 @@ pub(super) fn command_result(id: Value, events: &[u8]) -> Result<Value, serde_js
     } else if let Some(detail) = records.last().and_then(|e| e.get("detail")) {
         response["detail"] = detail.clone();
     }
-    Ok(response)
+    response
 }

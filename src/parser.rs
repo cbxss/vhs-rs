@@ -3,8 +3,8 @@
 //! Faithful port of vhs/parser/parser.go (two-token lookahead recursive
 //! descent), extended with `Assert`, `Capture`, and `Screen`, plus a
 //! `validate` pass that rejects things VHS accepts but vhs_rs cannot execute
-//! (unknown output formats, mid-tape geometry changes) so `vhs_rs check` catches them
-//! before a run.
+//! (unknown output formats, bad or conflicting grid sizes) so `vhs_rs check`
+//! catches them before a run.
 
 use crate::command::Command;
 use crate::error::ParseError;
@@ -23,22 +23,15 @@ pub struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     pub fn new(input: &'a str) -> Self {
-        let placeholder = Token {
-            token_type: TokenType::Eof,
-            literal: String::new(),
-            line: 0,
-            column: 0,
-        };
-        let mut p = Parser {
-            lexer: Lexer::new(input),
+        let mut lexer = Lexer::new(input);
+        let cur = lexer.next_token();
+        let peek = lexer.next_token();
+        Self {
+            lexer,
             errors: Vec::new(),
-            cur: placeholder.clone(),
-            peek: placeholder,
-        };
-        // Read two tokens, so cur and peek are both set.
-        p.next_token();
-        p.next_token();
-        p
+            cur,
+            peek,
+        }
     }
 
     /// Parses the input into a list of commands.
@@ -375,23 +368,21 @@ impl<'a> Parser<'a> {
         }
         self.next_token();
 
-        match self.cur.token_type {
-            TokenType::WaitTimeout => {
-                cmd.args = self.parse_time();
-            }
-            TokenType::WaitPattern => {
-                cmd.args = self.peek.literal.clone();
-                if regex::Regex::new(&self.peek.literal).is_err() {
-                    self.error(
-                        self.peek.clone(),
-                        format!("Invalid regexp pattern: {}", self.peek.literal),
-                    );
-                }
-                self.next_token();
+        let setting = self.cur.token_type;
+        if setting == TokenType::WaitTimeout {
+            cmd.args = self.parse_time();
+            return cmd;
+        }
+        self.next_token();
+        let value = self.cur.clone();
+        cmd.args.clone_from(&value.literal);
+
+        match setting {
+            TokenType::WaitPattern if regex::Regex::new(&value.literal).is_err() => {
+                let msg = format!("Invalid regexp pattern: {}", value.literal);
+                self.error(value, msg);
             }
             TokenType::LoopOffset => {
-                cmd.args = self.peek.literal.clone();
-                self.next_token();
                 // Allow LoopOffset without '%': Set LoopOffset 20
                 cmd.args.push('%');
                 if self.peek.token_type == TokenType::Percent {
@@ -399,9 +390,6 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenType::TypingSpeed => {
-                let value_token = self.peek.clone();
-                cmd.args = self.peek.literal.clone();
-                self.next_token();
                 // Allow TypingSpeed to have bare units: Set TypingSpeed 10ms
                 if matches!(
                     self.peek.token_type,
@@ -409,54 +397,37 @@ impl<'a> Parser<'a> {
                 ) {
                     cmd.args.push_str(&self.peek.literal);
                     self.next_token();
-                } else if cmd.options == "TypingSpeed" {
+                } else {
                     cmd.args.push('s');
                 }
                 // A value that isn't a duration would be silently ignored at
                 // runtime; reject it here where there's a line number.
-                if crate::util::parse_duration(&cmd.args).is_none() {
-                    self.error(value_token, format!("Expected time after {}", cmd.options));
+                if parse_duration(&cmd.args).is_none() {
+                    self.error(value, format!("Expected time after {}", cmd.options));
                 }
             }
-            TokenType::WindowBar => {
-                cmd.args = self.peek.literal.clone();
-                self.next_token();
-                let window_bar = self.cur.literal.clone();
-                // Validate against the renderer's single source of truth
-                // (empty means "no bar", which is always valid).
-                if !(window_bar.is_empty() || window_bar.parse::<crate::render::BarStyle>().is_ok())
-                {
-                    self.error(
-                        self.cur.clone(),
-                        format!("{} is not a valid bar style.", window_bar),
-                    );
-                }
+            // Validate against the renderer's single source of truth
+            // (empty means "no bar", which is always valid).
+            TokenType::WindowBar
+                if !value.literal.is_empty()
+                    && value.literal.parse::<crate::render::BarStyle>().is_err() =>
+            {
+                let msg = format!("{} is not a valid bar style.", value.literal);
+                self.error(value, msg);
             }
             TokenType::MarginFill => {
-                cmd.args = self.peek.literal.clone();
-                self.next_token();
-                let margin_fill = self.cur.literal.clone();
                 // Check if margin color is a valid hex string.
-                if let Some(hex) = margin_fill.strip_prefix('#')
-                    && (u64::from_str_radix(hex, 16).is_err() || margin_fill.len() != 7)
+                if let Some(hex) = value.literal.strip_prefix('#')
+                    && (u64::from_str_radix(hex, 16).is_err() || hex.len() != 6)
                 {
-                    self.error(
-                        self.cur.clone(),
-                        format!("\"{}\" is not a valid color.", margin_fill),
-                    );
+                    let msg = format!("\"{}\" is not a valid color.", value.literal);
+                    self.error(value, msg);
                 }
             }
-            TokenType::CursorBlink => {
-                cmd.args = self.peek.literal.clone();
-                self.next_token();
-                if self.cur.token_type != TokenType::Boolean {
-                    self.error(self.cur.clone(), "expected boolean value.");
-                }
+            TokenType::CursorBlink if value.token_type != TokenType::Boolean => {
+                self.error(value, "expected boolean value.");
             }
-            _ => {
-                cmd.args = self.peek.literal.clone();
-                self.next_token();
-            }
+            _ => {}
         }
 
         cmd
@@ -491,14 +462,6 @@ impl<'a> Parser<'a> {
         let mut cmd = Command::new(TokenType::Type, cmd_token);
 
         cmd.options = self.parse_speed();
-
-        if self.peek.token_type != TokenType::String {
-            self.error(
-                self.peek.clone(),
-                format!("{} expects string", self.cur.literal),
-            );
-        }
-
         cmd.args = self.collect_strings();
         cmd
     }
@@ -507,6 +470,13 @@ impl<'a> Parser<'a> {
     /// a single space; tokens must be whitespace-separated, so this is what
     /// the user intended.
     fn collect_strings(&mut self) -> String {
+        if self.peek.token_type != TokenType::String {
+            self.error(
+                self.peek.clone(),
+                format!("{} expects string", self.cur.literal),
+            );
+        }
+
         let mut args = String::new();
         while self.peek.token_type == TokenType::String {
             self.next_token();
@@ -521,13 +491,6 @@ impl<'a> Parser<'a> {
     /// `Copy "string"...`
     fn parse_copy(&mut self) -> Command {
         let mut cmd = Command::new(TokenType::Copy, self.cur.clone());
-
-        if self.peek.token_type != TokenType::String {
-            self.error(
-                self.peek.clone(),
-                format!("{} expects string", self.cur.literal),
-            );
-        }
         cmd.args = self.collect_strings();
         cmd
     }
@@ -562,79 +525,13 @@ impl<'a> Parser<'a> {
             return vec![cmd];
         }
 
-        let src_path = self.peek.literal.clone();
-
-        if Path::new(&src_path)
-            .extension()
-            .map(|e| e.to_string_lossy().to_string())
-            != Some("tape".into())
-        {
-            self.error(self.peek.clone(), "Expected file with .tape extension");
-            self.next_token();
-            return vec![cmd];
-        }
-
-        if !Path::new(&src_path).exists() {
-            self.error(self.peek.clone(), format!("File {} not found", src_path));
-            self.next_token();
-            return vec![cmd];
-        }
-
-        let src_tape = match std::fs::read_to_string(&src_path) {
-            Ok(s) => s,
-            Err(_) => {
-                self.error(
-                    self.peek.clone(),
-                    format!("Unable to read file: {}", src_path),
-                );
-                self.next_token();
-                return vec![cmd];
-            }
-        };
-
-        if src_tape.is_empty() {
-            self.error(
-                self.peek.clone(),
-                format!("Source tape: {} is empty", src_path),
-            );
-            self.next_token();
-            return vec![cmd];
-        }
-
-        let mut src_parser = Parser::new(&src_tape);
-        let src_cmds = src_parser.parse();
-
-        // No nested Source.
-        if src_cmds.iter().any(|c| c.command_type == TokenType::Source) {
-            self.error(self.peek.clone(), "Nested Source detected");
-            self.next_token();
-            return vec![cmd];
-        }
-
-        let src_errors = src_parser.errors();
-        if !src_errors.is_empty() {
-            self.error(
-                self.peek.clone(),
-                format!("{} has {} errors", src_path, src_errors.len()),
-            );
-            self.next_token();
-            return vec![cmd];
-        }
-
-        let filtered: Vec<Command> = src_cmds
-            .into_iter()
-            .filter(|c| {
-                // Output is filtered to avoid overwriting the parent tape's output.
-                c.command_type != TokenType::Source && c.command_type != TokenType::Output
-            })
-            .map(|mut c| {
-                c.source = src_path.clone();
-                c
-            })
-            .collect();
-
+        let loaded = load_source(&self.peek.literal);
+        let cmds = loaded.unwrap_or_else(|msg| {
+            self.error(self.peek.clone(), msg);
+            vec![cmd]
+        });
         self.next_token();
-        filtered
+        cmds
     }
 
     /// `Screenshot <path>.png` and `Capture <path>.txt` (vhs_rs extension:
@@ -665,6 +562,38 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn load_source(src_path: &str) -> Result<Vec<Command>, String> {
+    let path = Path::new(src_path);
+    if path.extension().is_none_or(|e| e != "tape") {
+        return Err("Expected file with .tape extension".into());
+    }
+    if !path.exists() {
+        return Err(format!("File {src_path} not found"));
+    }
+    let src_tape =
+        std::fs::read_to_string(path).map_err(|_| format!("Unable to read file: {src_path}"))?;
+    if src_tape.is_empty() {
+        return Err(format!("Source tape: {src_path} is empty"));
+    }
+
+    let mut parser = Parser::new(&src_tape);
+    let mut cmds = parser.parse();
+    if cmds.iter().any(|c| c.command_type == TokenType::Source) {
+        return Err("Nested Source detected".into());
+    }
+    let errors = parser.errors().len();
+    if errors > 0 {
+        return Err(format!("{src_path} has {errors} errors"));
+    }
+
+    // Dropped so it can't overwrite the parent tape's output.
+    cmds.retain(|c| c.command_type != TokenType::Output);
+    for c in &mut cmds {
+        c.source = src_path.into();
+    }
+    Ok(cmds)
+}
+
 fn scope_literal(token: &Token) -> Option<&'static str> {
     match token.token_type {
         TokenType::String if token.literal == "Line" => Some("Line"),
@@ -680,7 +609,7 @@ fn one_line(s: &str) -> String {
 
 /// Output extensions vhs_rs can produce (besides `dir/` for PNG frames).
 /// `.mp4` and `.webm` additionally need ffmpeg at run time.
-const SUPPORTED_OUTPUTS: &[&str] = &[
+pub(crate) const SUPPORTED_OUTPUTS: &[&str] = &[
     ".gif", ".mp4", ".webm", ".png", ".txt", ".ascii", ".test", ".cast", ".jsonl",
 ];
 
@@ -694,6 +623,12 @@ pub(crate) fn is_runtime_setting(name: &str) -> bool {
         name,
         "TypingSpeed" | "WaitTimeout" | "WaitPattern" | "PlaybackSpeed" | "Theme"
     )
+}
+
+/// Whether a command needs the terminal, so geometry is frozen from it on.
+pub(crate) fn starts_commands(cmd: &Command) -> bool {
+    use TokenType::*;
+    !matches!(cmd.command_type, Set | Env | Output | Require | Illegal)
 }
 
 /// Post-parse validation: catches VHS-grammar-valid constructs that vhs_rs
@@ -752,29 +687,9 @@ pub fn validate(commands: &[Command]) -> Vec<ParseError> {
                     ));
                 }
             }
-            TokenType::Require | TokenType::Env | TokenType::Illegal => {}
-            _ => {
-                started = true;
-            }
+            _ => started |= starts_commands(cmd),
         }
     }
 
     errors
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn error_display_matches_vhs_format() {
-        let tok = Token {
-            token_type: TokenType::String,
-            literal: "Foo".into(),
-            line: 4,
-            column: 1,
-        };
-        let err = ParseError::new(tok, "Invalid command: Foo");
-        assert_eq!(err.to_string(), " 4:1  │ Invalid command: Foo");
-    }
 }

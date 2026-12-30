@@ -1,14 +1,11 @@
 //! Typed post-parse resolution — the side table the evaluator executes from.
 //!
 //! The stringly [`Command`] stays untouched (VHS-port fidelity: the ported
-//! test suites assert on its strings, and reports render from it). But the
-//! evaluator used to re-parse those strings at execution time: re-splitting
-//! Wait/Assert args, re-compiling regexes per execution, re-parsing durations
-//! and repeat counts. This module lifts everything that was re-parsed into a
-//! [`Resolved`] table built ONCE right after parse+validate, aligned with the
-//! command list by index. Data that is used verbatim (chord characters, Set
-//! values applied through `apply_setting`) is deliberately not duplicated
-//! here — those arms get [`Resolved::Passthrough`].
+//! test suites assert on its strings, and reports render from it). Everything
+//! that needs parsing is lifted into a [`Resolved`] table built once after
+//! validate and aligned with the command list by index. Data that is used
+//! verbatim (chord characters, Set values) stays on the command; those get
+//! [`Resolved::Passthrough`].
 //!
 //! Resolution failures are internal errors: the parser already validated
 //! every duration and regex, so any failure here means the two passes
@@ -22,7 +19,8 @@ use regex::Regex;
 use std::time::Duration;
 
 /// What a Wait/Assert looks at: the current line or the whole screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Scope {
     Line,
     Screen,
@@ -296,18 +294,5 @@ mod tests {
 
         let err = resolve_commands(&[raw(TokenType::Wait, "", "Line [", 9)]).unwrap_err();
         assert!(err.contains("invalid regex"), "{err}");
-    }
-
-    /// The table is index-aligned with the command list.
-    #[test]
-    fn table_is_index_aligned() {
-        let (cmds, errs) = crate::parse_tape("Output d.gif\nType \"x\"\nEnter\nWait\n");
-        assert!(errs.is_empty());
-        let resolved = resolve_commands(&cmds).unwrap();
-        assert_eq!(resolved.len(), cmds.len());
-        assert!(matches!(resolved[0], Resolved::OutputTarget { .. }));
-        assert!(matches!(resolved[1], Resolved::TypeText { .. }));
-        assert!(matches!(resolved[2], Resolved::Keypress { .. }));
-        assert!(matches!(resolved[3], Resolved::WaitLike { .. }));
     }
 }

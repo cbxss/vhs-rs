@@ -184,12 +184,7 @@ impl ReportBuilder {
 
 impl RunReport {
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_else(|e| {
-            format!(
-                "{{\"version\":1,\"status\":\"runtime_error\",\"error\":\"report serialization failed: {}\"}}",
-                e
-            )
-        })
+        serde_json::to_string_pretty(self).expect("reports always serialize")
     }
 }
 

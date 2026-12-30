@@ -9,6 +9,9 @@ use crate::theme::{Rgb, Theme};
 /// Longest sequence worth buffering; every query is far shorter.
 const MAX_SEQUENCE: usize = 256;
 
+/// Private modes that make a terminal report the mouse.
+pub(crate) const MOUSE_MODES: [u16; 3] = [1000, 1002, 1003];
+
 /// Finds queries in a stream of output, across chunk boundaries.
 #[derive(Debug, Default)]
 pub(crate) struct Scanner {
@@ -102,7 +105,12 @@ pub(crate) fn input_modes(query: &Query) -> Option<(Vec<u16>, bool)> {
     };
     let known = [1, 1000, 1002, 1003, 1004, 1006, 1015, 2004];
     let modes = list.split(';').filter_map(|m| m.parse().ok());
-    Some((modes.filter(|m| known.contains(m)).collect(), on))
+    let mut modes: Vec<u16> = modes.filter(|m| known.contains(m)).collect();
+    // As in xterm, turning any mouse mode off stops mouse reporting.
+    if !on && modes.iter().any(|m| MOUSE_MODES.contains(m)) {
+        modes.extend(MOUSE_MODES);
+    }
+    Some((modes, on))
 }
 
 /// The terminal's answer, or `None` for anything that isn't a known query.
@@ -188,7 +196,7 @@ mod tests {
     #[test]
     fn tracks_input_modes() {
         let mut scanner = Scanner::default();
-        let seen: Vec<_> = "\x1b[?1h\x1b[?1002;1006;25h\x1b[4h\x1b[?2004l"
+        let seen: Vec<_> = "\x1b[?1h\x1b[?1002;1006;25h\x1b[4h\x1b[?2004l\x1b[?1006;1000l"
             .chars()
             .filter_map(|ch| scanner.push(ch))
             .filter_map(|q| input_modes(&q))
@@ -197,6 +205,7 @@ mod tests {
             (vec![1], true),
             (vec![1002, 1006], true),
             (vec![2004], false),
+            (vec![1006, 1000, 1000, 1002, 1003], false),
         ];
         assert_eq!(seen, want);
     }

@@ -87,20 +87,13 @@ enum TimelineEvent {
     },
     Command {
         t_us: u64,
-        index: usize,
-        line: usize,
-        command: String,
-        status: String,
-        elapsed_ms: u64,
+        #[serde(flatten)]
+        marker: CommandMarker,
     },
 }
 
 fn t_us(time: Duration) -> u64 {
     time.as_micros() as u64
-}
-
-fn from_us(t: u64) -> Duration {
-    Duration::from_micros(t)
 }
 
 impl TimelineEvent {
@@ -157,9 +150,6 @@ impl TimelineWriter {
     /// # Errors
     /// Any I/O error writing the file.
     pub fn sync(&mut self, events: &[SessionEvent]) -> io::Result<()> {
-        if self.written >= events.len() {
-            return Ok(());
-        }
         for ev in &events[self.written..] {
             self.write_line(&TimelineEvent::from_session(ev))?;
         }
@@ -186,11 +176,7 @@ impl TimelineWriter {
     pub fn write_command(&mut self, time: Duration, marker: &CommandMarker) -> io::Result<()> {
         self.write_line(&TimelineEvent::Command {
             t_us: t_us(time),
-            index: marker.index,
-            line: marker.line,
-            command: marker.command.clone(),
-            status: marker.status.clone(),
-            elapsed_ms: marker.elapsed_ms,
+            marker: marker.clone(),
         })?;
         self.out.flush()
     }
@@ -296,12 +282,6 @@ pub fn read_timeline(path: &Path) -> Result<Timeline, TimelineError> {
                     "output" | "resize" | "visibility" | "exit" | "theme" | "command"
                 );
                 if known {
-                    if i == last_index {
-                        timeline
-                            .warnings
-                            .push(format!("dropped truncated final line {}", i + 1));
-                        break;
-                    }
                     return Err(TimelineError::Corrupt(i + 1, e.to_string()));
                 }
                 timeline.warnings.push(format!(
@@ -315,46 +295,49 @@ pub fn read_timeline(path: &Path) -> Result<Timeline, TimelineError> {
     Ok(timeline)
 }
 
+impl TimelineHeader {
+    /// A header with vhs_rs's default playback settings, for recordings that
+    /// don't come from a tape.
+    pub(crate) fn plain(cols: usize, rows: usize, theme: Theme, render: RenderOptions) -> Self {
+        Self {
+            version: TIMELINE_VERSION,
+            cols,
+            rows,
+            shell: String::new(),
+            tape: None,
+            theme,
+            render,
+            cursor_blink: true,
+            max_fps: 50.0,
+            playback_speed: 1.0,
+            loop_offset: None,
+        }
+    }
+}
+
 impl Timeline {
     fn push(&mut self, ev: TimelineEvent) {
-        match ev {
-            TimelineEvent::Output { t_us, data } => self.events.push(SessionEvent {
-                time: from_us(t_us),
-                kind: SessionEventKind::Output(data),
-            }),
-            TimelineEvent::Resize { t_us, cols, rows } => self.events.push(SessionEvent {
-                time: from_us(t_us),
-                kind: SessionEventKind::Resize(cols, rows),
-            }),
-            TimelineEvent::Visibility { t_us, visible } => self.events.push(SessionEvent {
-                time: from_us(t_us),
-                kind: SessionEventKind::Visibility(visible),
-            }),
-            TimelineEvent::Exit { t_us } => self.events.push(SessionEvent {
-                time: from_us(t_us),
-                kind: SessionEventKind::Exit,
-            }),
-            TimelineEvent::Theme { t_us, theme } => {
-                self.theme_timeline.push((from_us(t_us), theme));
+        let (t_us, kind) = match ev {
+            TimelineEvent::Output { t_us, data } => (t_us, SessionEventKind::Output(data)),
+            TimelineEvent::Resize { t_us, cols, rows } => {
+                (t_us, SessionEventKind::Resize(cols, rows))
             }
-            TimelineEvent::Command {
-                t_us,
-                index,
-                line,
-                command,
-                status,
-                elapsed_ms,
-            } => self.markers.push((
-                from_us(t_us),
-                CommandMarker {
-                    index,
-                    line,
-                    command,
-                    status,
-                    elapsed_ms,
-                },
-            )),
-        }
+            TimelineEvent::Visibility { t_us, visible } => {
+                (t_us, SessionEventKind::Visibility(visible))
+            }
+            TimelineEvent::Exit { t_us } => (t_us, SessionEventKind::Exit),
+            TimelineEvent::Theme { t_us, theme } => {
+                let time = Duration::from_micros(t_us);
+                return self.theme_timeline.push((time, theme));
+            }
+            TimelineEvent::Command { t_us, marker } => {
+                return self.markers.push((Duration::from_micros(t_us), marker));
+            }
+        };
+        self.events.push(SessionEvent {
+            time: Duration::from_micros(t_us),
+            kind,
+        });
     }
 }
 
@@ -634,9 +617,12 @@ mod tests {
         assert_eq!(v["version"], 1);
         assert_eq!(v["cols"], 77);
         assert_eq!(v["render"]["width"], 1200);
-        assert_eq!(v["render"]["margin_fill"], serde_json::Value::Null);
+        assert_eq!(
+            v["render"].get("margin_fill"),
+            Some(&serde_json::Value::Null)
+        );
         assert_eq!(v["theme"]["background"], "#171717");
-        assert!(v["loop_offset"].is_null() || v.get("loop_offset").is_none());
+        assert_eq!(v.get("loop_offset"), None);
 
         std::fs::remove_file(&path).ok();
     }
