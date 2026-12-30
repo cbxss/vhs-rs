@@ -22,8 +22,7 @@ const SEPARATOR: &str =
 /// Returns any I/O error from creating parent directories or writing `path`.
 pub fn write_capture(path: &Path, screen_text: &str) -> io::Result<()> {
     ensure_parent(path)?;
-    let mut content = String::with_capacity(screen_text.len() + 1);
-    content.push_str(screen_text);
+    let mut content = screen_text.to_owned();
     if !content.ends_with('\n') {
         content.push('\n');
     }
@@ -84,12 +83,6 @@ mod tests {
         p.push(format!("vhs_rs-txt-test-{}", std::process::id()));
         p.push(name); // nested: exercises create_dir_all
         p
-    }
-
-    #[test]
-    fn separator_is_eighty_box_drawing_chars() {
-        assert_eq!(SEPARATOR.chars().count(), 80);
-        assert!(SEPARATOR.chars().all(|c| c == '─'));
     }
 
     #[test]

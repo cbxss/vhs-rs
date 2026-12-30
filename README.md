@@ -245,7 +245,6 @@ try {
 }
 ```
 
-The same interface works for automation scripts, test runners, and coding agents.
 The CLI also supports stdin tapes and a persistent JSON REPL.
 
 ## Capabilities and limits

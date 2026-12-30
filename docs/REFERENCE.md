@@ -256,19 +256,3 @@ inline JSON), `WindowBar` (`Colorful`, `ColorfulRight`, `Rings`, `RingsRight`),
 `Framerate` (GIF max fps, capped at 50), `PlaybackSpeed`, `LoopOffset`,
 `CursorBlink` (on by default), and `Shell` (`bash`, `sh`, `zsh`, `fish` — each
 spawned with its no-config flags).
-
-## How is this different from VHS?
-
-VHS 2 has its own terminal and renderer, and needs ffmpeg for every output
-(versions before 2 also needed Chromium and ttyd). It supports integration testing
-using text/golden output. vhs-rs draws GIFs and PNGs without ffmpeg and adds
-explicit assertions, structured reports, and failure artifacts.
-
-|  | VHS | vhs-rs |
-| --- | --- | --- |
-| runtime deps | ffmpeg | chosen shell (Bash by default) |
-| assertions | — | `Assert`, exit code 1 |
-| machine output | prose on stderr | `--json` report |
-| failure artifacts | — | screen dumped as `.txt` + `.png`, always |
-| `.mp4`/`.webm` | yes | with ffmpeg installed |
-

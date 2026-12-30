@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use crate::encode::{FrameSink, png};
@@ -151,7 +151,6 @@ impl FrameSink for FixedRate {
 
 struct Ffmpeg {
     child: Child,
-    stdin: Option<ChildStdin>,
 }
 
 impl Ffmpeg {
@@ -177,7 +176,7 @@ impl Ffmpeg {
         // `x:` as a protocol.
         let mut target = std::ffi::OsString::from("file:");
         target.push(path);
-        let mut child = Command::new("ffmpeg")
+        let child = Command::new("ffmpeg")
             .args(["-y", "-loglevel", "error", "-f", "rawvideo"])
             .args(["-pix_fmt", "rgba", "-s", &format!("{width}x{height}")])
             .args(["-r", &fps.to_string(), "-i", "-"])
@@ -191,13 +190,12 @@ impl Ffmpeg {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| io::Error::new(e.kind(), format!("could not run ffmpeg: {e}")))?;
-        let stdin = child.stdin.take();
-        Ok(Self { child, stdin })
+        Ok(Self { child })
     }
 
     /// Waits for ffmpeg; its own message explains a failure best.
     fn wait(&mut self) -> io::Result<()> {
-        drop(self.stdin.take());
+        drop(self.child.stdin.take());
         let mut message = String::new();
         if let Some(mut stderr) = self.child.stderr.take() {
             stderr.read_to_string(&mut message)?;
@@ -217,7 +215,7 @@ impl Ffmpeg {
 impl Ticks for Ffmpeg {
     fn write(&mut self, rgba: &[u8], repeat: u64) -> io::Result<()> {
         for _ in 0..repeat {
-            let stdin = self.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+            let stdin = self.child.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
             if let Err(e) = stdin.write_all(rgba) {
                 self.wait()?;
                 return Err(e);

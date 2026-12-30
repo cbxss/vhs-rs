@@ -135,8 +135,7 @@ pub struct FontSet {
     min_ymin: i32,
 }
 
-// `fontdue::Font` has no `Debug` impl; the pixel size and cache occupancy
-// are the useful bits anyway.
+// Derived output would dump every cached glyph bitmap.
 impl std::fmt::Debug for FontSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FontSet")
@@ -357,8 +356,7 @@ mod tests {
         let fonts = FontSet::new(22.0);
         let m = fonts.metrics(1.0, 1.0);
         assert_eq!(m.cell_h, 29.0); // JetBrains Mono is 1.32em tall
-        assert!(m.cell_w > 8.0 && m.cell_w < 22.0, "cell_w = {}", m.cell_w);
-        assert_eq!(m.cell_w.fract(), 0.0, "cell_w must be whole pixels");
+        assert_eq!(m.cell_w, 14.0); // 0.6em advance plus 1px of spacing
         assert!(m.baseline > 0.0 && m.baseline <= m.cell_h + 4.0);
         assert!(m.underline_y > m.strikeout_y);
         // Line height scales the cell.
@@ -423,32 +421,11 @@ mod tests {
     }
 
     #[test]
-    fn cell_metrics_match_plain_jetbrains_mono() {
-        // JetBrains Mono's '0' advance is 600/1000 em; the grid derives from
-        // the main font only, never the symbols fallback. Guard within 1%.
-        let px = 22.0;
-        let fonts = FontSet::new(px);
-        let advance = fonts.pick(false, false).metrics('0', px).advance_width;
-        let expected = 0.6 * px;
-        assert!(
-            (advance - expected).abs() <= expected * 0.01,
-            "'0' advance {advance} deviates >1% from {expected}"
-        );
-    }
-
-    #[test]
-    fn missing_glyph_falls_back() {
-        let mut fonts = FontSet::new(22.0);
-        // A noncharacter no font covers: must not panic and should draw the
-        // replacement square (which has ink).
-        let g = fonts.glyph('\u{10FFFE}', false, false);
-        assert!(g.bitmap.iter().any(|&c| c > 0), "replacement glyph has ink");
-    }
-
-    #[test]
     fn emoji_never_render_as_the_replacement_square() {
         let mut fonts = FontSet::new(22.0);
+        // A noncharacter no font covers.
         let square = fonts.glyph('\u{10FFFE}', false, false).bitmap.clone();
+        assert!(square.iter().any(|&c| c > 0), "replacement glyph has ink");
         for ch in ['🚀', '😀', '✅', '🔥'] {
             let g = fonts.glyph(ch, false, false);
             assert!(

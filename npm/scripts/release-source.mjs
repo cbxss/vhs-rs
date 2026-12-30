@@ -2,13 +2,10 @@ import { appendFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
+import { platforms } from "./platforms.mjs";
 
 const exec = promisify(execFile);
 const verificationPrefix = "verify / verify (";
-// Built by every release so far. Later releases have more platforms; each of
-// their verification jobs must have passed too, and publish.mjs separately
-// refuses to run without all packages.
-const requiredPlatforms = ["linux-x64", "darwin-arm64"];
 
 export function validateRecovery(run, jobs, workflowId, tagSha, repository) {
   if (
@@ -29,7 +26,7 @@ export function validateRecovery(run, jobs, workflowId, tagSha, repository) {
   const names = new Set(
     jobs.map((job) => job.name).filter((n) => n.startsWith(verificationPrefix)),
   );
-  for (const platform of requiredPlatforms) {
+  for (const platform of platforms) {
     if (![...names].some((name) => name.includes(`, ${platform}, `)))
       throw new Error(`Source release verification did not pass: ${platform}`);
   }
@@ -59,10 +56,7 @@ async function main() {
       tag: process.env.GITHUB_REF_NAME,
       "run-id": process.env.GITHUB_RUN_ID,
     };
-  } else if (
-    event === "workflow_dispatch" &&
-    /^[1-9]\d*$/.test(sourceId ?? "")
-  ) {
+  } else if (event === "workflow_dispatch" && /^[1-9]\d*$/.test(sourceId)) {
     const api = async (path, args = []) =>
       JSON.parse(
         (await exec("gh", ["api", `repos/${repository}/${path}`, ...args]))

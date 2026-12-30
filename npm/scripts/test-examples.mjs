@@ -12,12 +12,11 @@ import {
   rm,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
 
 const exec = promisify(execFile);
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const root = resolve(import.meta.dirname, "../..");
 const binary = resolve(
   process.argv.slice(2).find((arg) => !arg.startsWith("--")) ??
     join(root, "target/debug/vhs-rs"),

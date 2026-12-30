@@ -3,14 +3,13 @@ import { createServer } from "node:http";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { packages as names } from "./platforms.mjs";
 const exec = promisify(execFile);
-const script = resolve(dirname(fileURLToPath(import.meta.url)), "publish.mjs");
+const script = join(import.meta.dirname, "publish.mjs");
 const { version } = JSON.parse(
   await readFile(new URL("../vhs-rs/package.json", import.meta.url)),
 );
@@ -49,8 +48,7 @@ const dir=process.env.VHS_RELEASE_FIXTURE;
 const meta=JSON.parse(fs.readFileSync(dir+'/meta.json'));
 const remote=JSON.parse(fs.readFileSync(dir+'/remote.json'));
 const args=process.argv.slice(2);
-if(args[0]==='view') { const name=args[1].slice(0,args[1].lastIndexOf('@')); if(!remote[name]) {console.error('E404');process.exit(1);} console.log(JSON.stringify(remote[name])); }
-else if(args[0]==='publish') { const item=meta[args[1]]; if(!item) throw new Error('Unexpected artifact');remote[item.name]=item.integrity;fs.writeFileSync(dir+'/remote.json',JSON.stringify(remote));fs.appendFileSync(dir+'/order',item.name+'\\n'); }
+if(args[0]==='publish') { const item=meta[args[1]]; if(!item) throw new Error('Unexpected artifact');remote[item.name]=item.integrity;fs.writeFileSync(dir+'/remote.json',JSON.stringify(remote));fs.appendFileSync(dir+'/order',item.name+'\\n'); }
 else throw new Error('Unexpected npm command');
 `,
     { mode: 0o755 },

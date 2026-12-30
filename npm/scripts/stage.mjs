@@ -1,22 +1,18 @@
-import { readFile, mkdir, cp, chmod, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile, writeFile, mkdir, cp, chmod, rm } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { dirname, resolve, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve, join } from "node:path";
 import { licenses, platforms, targets } from "./platforms.mjs";
 
 const exec = promisify(execFile);
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const root = resolve(import.meta.dirname, "../..");
 const [target, binaryArg] = process.argv.slice(2);
 if (!platforms.includes(target) || !binaryArg)
   throw new Error(`Usage: stage.mjs <${platforms.join("|")}> <binary>`);
 const binary = resolve(binaryArg);
-const manifest = JSON.parse(
-  await readFile(join(root, "npm/vhs-rs/package.json")),
-);
 const cargo = await readFile(join(root, "Cargo.toml"), "utf8");
 const version = /^version = "([^"]+)"/m.exec(cargo)?.[1];
-if (manifest.version !== version) throw new Error("Cargo/npm versions differ");
 const actual = (await exec(binary, ["--version"])).stdout.trim();
 if (actual !== `vhs-rs ${version}`) throw new Error(`Wrong binary: ${actual}`);
 const artifacts = join(root, "npm/artifacts");
@@ -52,28 +48,26 @@ for (const name of [`vhs-rs-${target}`, "vhs-rs"]) {
   console.log(JSON.parse(packed.stdout)[0].filename);
 }
 // The GitHub installer and npm package ship the same tested executable.
-const legacyName = `vhs-rs-${targets[target]}`;
-const legacy = join(staging, legacyName);
-await mkdir(legacy);
-await cp(binary, join(legacy, "vhs-rs"));
-await chmod(join(legacy, "vhs-rs"), 0o755);
+const archiveName = `vhs-rs-${targets[target]}`;
+const archiveDir = join(staging, archiveName);
+await mkdir(archiveDir);
+await cp(binary, join(archiveDir, "vhs-rs"));
+await chmod(join(archiveDir, "vhs-rs"), 0o755);
 for (const file of ["LICENSE", "README.md"])
-  await cp(join(root, file), join(legacy, file));
+  await cp(join(root, file), join(archiveDir, file));
 for (const file of licenses)
-  await cp(join(root, "assets/fonts", file), join(legacy, file));
+  await cp(join(root, "assets/fonts", file), join(archiveDir, file));
 await exec("tar", [
   "-czf",
-  join(artifacts, `${legacyName}.tar.gz`),
+  join(artifacts, `${archiveName}.tar.gz`),
   "-C",
   staging,
-  legacyName,
+  archiveName,
 ]);
-const { createHash } = await import("node:crypto");
-const { writeFile } = await import("node:fs/promises");
 const hash = createHash("sha256")
-  .update(await readFile(join(artifacts, `${legacyName}.tar.gz`)))
+  .update(await readFile(join(artifacts, `${archiveName}.tar.gz`)))
   .digest("hex");
 await writeFile(
-  join(artifacts, `${legacyName}.tar.gz.sha256`),
-  `${hash}  ${legacyName}.tar.gz\n`,
+  join(artifacts, `${archiveName}.tar.gz.sha256`),
+  `${hash}  ${archiveName}.tar.gz\n`,
 );

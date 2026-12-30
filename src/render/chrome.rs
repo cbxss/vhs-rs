@@ -84,13 +84,7 @@ pub fn draw_window(canvas: &mut Canvas, rect: (i32, i32, i32, i32), bg: Rgb, bor
     }
     for y in y0.max(0)..y1.min(canvas.h as i32) {
         for x in x0.max(0)..x1.min(canvas.w as i32) {
-            let in_corner =
-                (x < x0 + radius || x >= x1 - radius) && (y < y0 + radius || y >= y1 - radius);
-            if in_corner {
-                canvas.blend_px(x, y, bg, rounded_rect_coverage(x, y, rect, radius));
-            } else {
-                canvas.set_px(x, y, bg);
-            }
+            canvas.blend_px(x, y, bg, rounded_rect_coverage(x, y, rect, radius));
         }
     }
 }
@@ -99,10 +93,7 @@ pub fn draw_window(canvas: &mut Canvas, rect: (i32, i32, i32, i32), bg: Rgb, bor
 fn fill_circle(canvas: &mut Canvas, cx: i32, cy: i32, r: i32, color: Rgb) {
     for y in (cy - r)..=(cy + r) {
         for x in (cx - r)..=(cx + r) {
-            let cov = circle_coverage(x, y, cx, cy, r);
-            if cov > 0.0 {
-                canvas.blend_px(x, y, color, cov);
-            }
+            canvas.blend_px(x, y, color, circle_coverage(x, y, cx, cy, r));
         }
     }
 }

@@ -37,7 +37,7 @@ async function fixture(t, script, manifestVersion = expectedVersion) {
     { mode: 0o755 },
   );
   const sdk = await import(pathToFileURL(join(scope, "vhs-rs/dist/index.js")));
-  return { sdk, root };
+  return { sdk };
 }
 const hello = `console.log(JSON.stringify({kind:'ready',version:1,binary_version:${JSON.stringify(expectedVersion)}}));`;
 const configure = `let buf=''; process.stdin.setEncoding('utf8'); process.stdin.on('data', chunk => { buf+=chunk; let end; while((end=buf.indexOf('\\n'))>=0) { const req=JSON.parse(buf.slice(0,end));buf=buf.slice(end+1); handle(req); } });`;
@@ -87,7 +87,7 @@ test("partial frames and split unicode are decoded across pipe chunks", async (t
 });
 
 test("abort force-kills an unresponsive child and rejects all outstanding work", async (t) => {
-  const { sdk, root } = await fixture(
+  const { sdk } = await fixture(
     t,
     hello +
       configure +

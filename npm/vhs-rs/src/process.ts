@@ -23,7 +23,7 @@ export class ManagedProcess {
   private killTimer: NodeJS.Timeout | undefined;
   private budgetTimer: NodeJS.Timeout | undefined;
   private closed = false;
-  private readonly grace: number;
+  readonly grace: number;
 
   constructor(args: string[], options: ProcessOptions) {
     if (options.signal?.aborted)
@@ -31,10 +31,7 @@ export class ManagedProcess {
     if (options.timeoutMs !== undefined) milliseconds(options.timeoutMs);
     this.grace = options.shutdownTimeoutMs ?? 5000;
     milliseconds(this.grace, "shutdownTimeoutMs");
-    if (
-      this.grace > 2_147_483_647 ||
-      (options.timeoutMs ?? 0) + this.grace > 2_147_483_647
-    ) {
+    if ((options.timeoutMs ?? 0) + this.grace > 2_147_483_647) {
       throw new VhsError(
         "Timeout plus shutdown grace must fit a Node timer (2147483647 ms)",
         "invalid_argument",
@@ -44,7 +41,6 @@ export class ManagedProcess {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       env: { ...process.env, ...options.env },
       stdio: "pipe",
-      shell: false,
     });
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk: string) => {

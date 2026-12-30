@@ -156,27 +156,22 @@ fn bitmap_glyph(face: &Face<'_>, id: GlyphId, fit: GlyphBox) -> Option<CachedGly
 
 fn decode_png(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    decoder.set_transformations(
+        png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
+    );
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     let buf = &buf[..info.buffer_size()];
     let rgba = match info.color_type {
         png::ColorType::Rgba => buf.to_vec(),
-        png::ColorType::Rgb => buf
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|p| [p[0], p[1], p[2], 255])
-            .collect(),
         png::ColorType::GrayscaleAlpha => buf
             .as_chunks::<2>()
             .0
             .iter()
             .flat_map(|p| [p[0], p[0], p[0], p[1]])
             .collect(),
-        png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        png::ColorType::Indexed => return None, // expanded by the decoder
+        _ => return None, // the decoder expands everything else
     };
     Some((info.width as usize, info.height as usize, rgba))
 }
