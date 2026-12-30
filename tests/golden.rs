@@ -12,35 +12,23 @@
 //! ```sh
 //! UPDATE_GOLDEN=1 cargo test --test golden
 //! ```
-//!
-//! PNG artifacts are checked structurally (exists, decodes, expected
-//! dimensions) rather than byte-pinned, so glyph rendering can evolve
-//! without churning fixtures.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+mod common;
+use common::{scratch, vhs_rs};
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/golden")
-}
-
-/// Fresh scratch directory for one test run (std-only; no tempfile dep).
-fn scratch_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vhs_rs-golden-{}-{}", name, std::process::id()));
-    if dir.exists() {
-        fs::remove_dir_all(&dir).expect("clear stale scratch dir");
-    }
-    fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
 }
 
 /// Runs `<name>.tape` with the built binary, cwd'd into a scratch dir so the
 /// tape's relative `Output` paths land there. Returns the scratch dir.
 fn run_tape(name: &str) -> PathBuf {
     let tape = fixture_dir().join(format!("{name}.tape"));
-    let out = scratch_dir(name);
-    let output = Command::new(env!("CARGO_BIN_EXE_vhs-rs"))
+    let out = scratch(name);
+    let output = vhs_rs()
         .arg("run")
         .arg("--quiet")
         .arg(&tape)
@@ -82,7 +70,6 @@ fn check_golden(name: &str) -> PathBuf {
         "golden mismatch for {name}.tape \
          (regen with `UPDATE_GOLDEN=1 cargo test --test golden` if intentional)"
     );
-    assert_eq!(expected, actual, "golden byte mismatch for {name}.tape");
     out
 }
 
@@ -115,8 +102,12 @@ fn golden_colors() {
     // colors.tape sets Width 800 / Height 400 and takes a screenshot.
     check_png(&out.join("colors-shot.png"), 800, 400);
     // Screenshot always writes a plain-text sibling next to the PNG.
-    let sibling = out.join("colors-shot.txt");
-    assert!(sibling.exists(), "missing screenshot text sibling");
+    // The golden ends with the same screen, then its separator line.
+    let sibling = fs::read_to_string(out.join("colors-shot.txt")).expect("screenshot text");
+    let golden = fs::read_to_string(out.join("colors.txt")).unwrap();
+    let last_frame = golden.trim_end().rsplit_once('\n').unwrap().0;
+    assert!(sibling.contains("bold-green"), "{sibling}");
+    assert!(last_frame.ends_with(sibling.trim_end()), "{sibling}");
     let _ = fs::remove_dir_all(&out);
 }
 

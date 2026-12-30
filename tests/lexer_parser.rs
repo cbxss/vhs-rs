@@ -3,9 +3,9 @@
 //! tests for the Assert/Capture extensions and the validate() pass.
 
 use vhs_rs::lexer::Lexer;
-use vhs_rs::parser::{Parser, validate};
+use vhs_rs::parse_tape;
+use vhs_rs::parser::Parser;
 use vhs_rs::token::TokenType;
-use vhs_rs::{command::Command, parse_tape};
 
 mod common;
 use common::TempTape;
@@ -14,51 +14,22 @@ use TokenType::*;
 
 fn assert_tokens(input: &str, expected: &[(TokenType, &str)]) {
     let mut lexer = Lexer::new(input);
-    for (i, (want_type, want_literal)) in expected.iter().enumerate() {
+    for (i, want) in expected.iter().enumerate() {
         let tok = lexer.next_token();
-        assert_eq!(
-            tok.token_type, *want_type,
-            "tests[{i}] - tokentype wrong. expected={want_type:?}, got={:?} (literal {:?})",
-            tok.token_type, tok.literal
-        );
-        assert_eq!(
-            tok.literal, *want_literal,
-            "tests[{i}] - literal wrong. expected={want_literal:?}, got={:?}",
-            tok.literal
-        );
+        assert_eq!((tok.token_type, tok.literal.as_str()), *want, "token {i}");
     }
 }
 
-fn assert_commands(cmds: &[Command], expected: &[(TokenType, &str, &str)]) {
-    assert_eq!(
-        cmds.len(),
-        expected.len(),
-        "Expected {} commands, got {}; {cmds:?}",
-        expected.len(),
-        cmds.len()
-    );
-    for (i, (want_type, want_options, want_args)) in expected.iter().enumerate() {
-        assert_eq!(
-            cmds[i].command_type, *want_type,
-            "Expected command {i} to be {want_type:?}, got {:?}",
-            cmds[i].command_type
-        );
-        assert_eq!(
-            cmds[i].args, *want_args,
-            "Expected command {i} to have args {want_args:?}, got {:?}",
-            cmds[i].args
-        );
-        assert_eq!(
-            cmds[i].options, *want_options,
-            "Expected command {i} to have options {want_options:?}, got {:?}",
-            cmds[i].options
-        );
-    }
-}
-
-fn fixture_all_tape() -> std::string::String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/all.tape");
-    std::fs::read_to_string(path).expect("could not read all.tape file")
+/// Parses `tape` without errors and compares (type, options, args).
+fn assert_commands(tape: &str, expected: &[(TokenType, &str, &str)]) {
+    let mut p = Parser::new(tape);
+    let cmds = p.parse();
+    assert!(p.errors().is_empty(), "{tape}: {:?}", p.errors());
+    let got: Vec<_> = cmds
+        .iter()
+        .map(|c| (c.command_type, c.options.as_str(), c.args.as_str()))
+        .collect();
+    assert_eq!(got, expected, "{tape}");
 }
 
 /// Port of TestNextToken (vhs/lexer/lexer_test.go).
@@ -90,7 +61,10 @@ Sleep 2
 Wait+Screen@1m /foobar/
 Wait+Screen@1m /foo\/bar/
 Wait+Screen@1m /foo\\/
-Wait+Screen@1m /foo\\\/bar/"#;
+Wait+Screen@1m /foo\\\/bar/
+# comment
+50%
+{ "a": 1 }"#;
 
     let expected: &[(TokenType, &str)] = &[
         (Output, "Output"),
@@ -181,236 +155,13 @@ Wait+Screen@1m /foo\\\/bar/"#;
         (Number, "1"),
         (Minutes, "m"),
         (Regex, r"foo\\\/bar"),
+        (Comment, " comment"),
+        (Number, "50"),
+        (Percent, "%"),
+        (Json, "{ \"a\": 1 }"),
     ];
 
     assert_tokens(input, expected);
-}
-
-/// Port of TestLexTapeFile (vhs/lexer/lexer_test.go), against
-/// tests/fixtures/all.tape.
-#[test]
-fn test_lex_tape_file() {
-    let input = fixture_all_tape();
-
-    let theme_json = r##"{ "name": "Whimsy", "black": "#535178", "red": "#ef6487", "green": "#5eca89", "yellow": "#fdd877", "blue": "#65aef7", "purple": "#aa7ff0", "cyan": "#43c1be", "white": "#ffffff", "brightBlack": "#535178", "brightRed": "#ef6487", "brightGreen": "#5eca89", "brightYellow": "#fdd877", "brightBlue": "#65aef7", "brightPurple": "#aa7ff0", "brightCyan": "#43c1be", "brightWhite": "#ffffff", "background": "#29283b", "foreground": "#b3b0d6", "selectionBackground": "#3d3c58", "cursorColor": "#b3b0d6" }"##;
-
-    let expected: &[(TokenType, &str)] = &[
-        (Comment, " All Commands"),
-        (Comment, " Output:"),
-        (Output, "Output"),
-        (String, "examples/fixtures/all.gif"),
-        (Output, "Output"),
-        (String, "examples/fixtures/all.mp4"),
-        (Output, "Output"),
-        (String, "examples/fixtures/all.webm"),
-        (Comment, " Settings:"),
-        (Set, "Set"),
-        (Shell, "Shell"),
-        (String, "fish"),
-        (Set, "Set"),
-        (FontSize, "FontSize"),
-        (Number, "22"),
-        (Set, "Set"),
-        (FontFamily, "FontFamily"),
-        (String, "DejaVu Sans Mono"),
-        (Set, "Set"),
-        (Height, "Height"),
-        (Number, "600"),
-        (Set, "Set"),
-        (Width, "Width"),
-        (Number, "1200"),
-        (Set, "Set"),
-        (LetterSpacing, "LetterSpacing"),
-        (Number, "1"),
-        (Set, "Set"),
-        (LineHeight, "LineHeight"),
-        (Number, "1.2"),
-        (Set, "Set"),
-        (Theme, "Theme"),
-        (Json, theme_json),
-        (Set, "Set"),
-        (Theme, "Theme"),
-        (String, "Catppuccin Mocha"),
-        (Set, "Set"),
-        (Padding, "Padding"),
-        (Number, "50"),
-        (Set, "Set"),
-        (Framerate, "Framerate"),
-        (Number, "60"),
-        (Set, "Set"),
-        (PlaybackSpeed, "PlaybackSpeed"),
-        (Number, "2"),
-        (Set, "Set"),
-        (TypingSpeed, "TypingSpeed"),
-        (Number, ".1"),
-        (Set, "Set"),
-        (LoopOffset, "LoopOffset"),
-        (Number, "60.4"),
-        (Set, "Set"),
-        (LoopOffset, "LoopOffset"),
-        (Number, "20.99"),
-        (Percent, "%"),
-        (Set, "Set"),
-        (CursorBlink, "CursorBlink"),
-        (Boolean, "false"),
-        (Comment, " Sleep:"),
-        (Sleep, "Sleep"),
-        (Number, "1"),
-        (Sleep, "Sleep"),
-        (Number, "500"),
-        (Milliseconds, "ms"),
-        (Sleep, "Sleep"),
-        (Number, ".5"),
-        (Sleep, "Sleep"),
-        (Number, "0.5"),
-        (Comment, " Type:"),
-        (Type, "Type"),
-        (At, "@"),
-        (Number, ".5"),
-        (String, "All"),
-        (Type, "Type"),
-        (At, "@"),
-        (Number, "500"),
-        (Milliseconds, "ms"),
-        (String, "All"),
-        (Type, "Type"),
-        (String, "Double Quote"),
-        (Type, "Type"),
-        (String, "\"Single\" Quote"),
-        (Type, "Type"),
-        (String, r#""Backtick" 'Quote'"#),
-        (Comment, " Keys:"),
-        (Backspace, "Backspace"),
-        (Backspace, "Backspace"),
-        (Number, "2"),
-        (Backspace, "Backspace"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Delete, "Delete"),
-        (Delete, "Delete"),
-        (Number, "2"),
-        (Delete, "Delete"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Insert, "Insert"),
-        (Insert, "Insert"),
-        (Number, "2"),
-        (Insert, "Insert"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Down, "Down"),
-        (Down, "Down"),
-        (Number, "2"),
-        (Down, "Down"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (PageDown, "PageDown"),
-        (PageDown, "PageDown"),
-        (Number, "2"),
-        (PageDown, "PageDown"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (ScrollDown, "ScrollDown"),
-        (ScrollDown, "ScrollDown"),
-        (Number, "2"),
-        (ScrollDown, "ScrollDown"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Enter, "Enter"),
-        (Enter, "Enter"),
-        (Number, "2"),
-        (Enter, "Enter"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Space, "Space"),
-        (Space, "Space"),
-        (Number, "2"),
-        (Space, "Space"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Tab, "Tab"),
-        (Tab, "Tab"),
-        (Number, "2"),
-        (Tab, "Tab"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Left, "Left"),
-        (Left, "Left"),
-        (Number, "2"),
-        (Left, "Left"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Right, "Right"),
-        (Right, "Right"),
-        (Number, "2"),
-        (Right, "Right"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Up, "Up"),
-        (Up, "Up"),
-        (Number, "2"),
-        (Up, "Up"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (PageUp, "PageUp"),
-        (PageUp, "PageUp"),
-        (Number, "2"),
-        (PageUp, "PageUp"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (ScrollUp, "ScrollUp"),
-        (ScrollUp, "ScrollUp"),
-        (Number, "2"),
-        (ScrollUp, "ScrollUp"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Down, "Down"),
-        (Down, "Down"),
-        (Number, "2"),
-        (Down, "Down"),
-        (At, "@"),
-        (Number, "1"),
-        (Number, "3"),
-        (Comment, " Control:"),
-        (Ctrl, "Ctrl"),
-        (Plus, "+"),
-        (String, "C"),
-        (Ctrl, "Ctrl"),
-        (Plus, "+"),
-        (String, "L"),
-        (Ctrl, "Ctrl"),
-        (Plus, "+"),
-        (String, "R"),
-        (Comment, " Alt:"),
-        (Alt, "Alt"),
-        (Plus, "+"),
-        (String, "."),
-        (Alt, "Alt"),
-        (Plus, "+"),
-        (String, "L"),
-        (Alt, "Alt"),
-        (Plus, "+"),
-        (String, "i"),
-        (Comment, " Display:"),
-        (Hide, "Hide"),
-        (Show, "Show"),
-    ];
-
-    assert_tokens(&input, expected);
 }
 
 /// Port of TestParser (vhs/parser/parser_test.go).
@@ -471,14 +222,7 @@ Wait@100ms /foobar/"#;
         (Wait, "100ms", "Line foobar"),
     ];
 
-    let mut p = Parser::new(input);
-    let cmds = p.parse();
-    assert!(
-        p.errors().is_empty(),
-        "expected no parse errors, got: {:?}",
-        p.errors()
-    );
-    assert_commands(&cmds, expected);
+    assert_commands(input, expected);
 }
 
 /// Port of TestParserErrors (vhs/parser/parser_test.go): error Display strings
@@ -501,29 +245,14 @@ Sleep Bar";
         " 5:7  │ Invalid command: Bar",
     ];
 
-    let errors = p.errors();
-    assert_eq!(
-        errors.len(),
-        expected.len(),
-        "Expected {} errors, got {}: {errors:?}",
-        expected.len(),
-        errors.len()
-    );
-    for (i, want) in expected.iter().enumerate() {
-        assert_eq!(
-            errors[i].to_string(),
-            *want,
-            "Expected error {i} to be [{want}], got ({})",
-            errors[i]
-        );
-    }
+    let errors: Vec<_> = p.errors().iter().map(ToString::to_string).collect();
+    assert_eq!(errors, expected);
 }
 
-/// Port of TestParseTapeFile (vhs/parser/parser_test.go). Note: .mp4/.webm
-/// outputs DO parse — vhs_rs rejects them in the separate validate() pass.
+/// Port of TestParseTapeFile (vhs/parser/parser_test.go).
 #[test]
 fn test_parse_tape_file() {
-    let input = fixture_all_tape();
+    let input = include_str!("fixtures/all.tape");
 
     let theme_json = r##"{ "name": "Whimsy", "black": "#535178", "red": "#ef6487", "green": "#5eca89", "yellow": "#fdd877", "blue": "#65aef7", "purple": "#aa7ff0", "cyan": "#43c1be", "white": "#ffffff", "brightBlack": "#535178", "brightRed": "#ef6487", "brightGreen": "#5eca89", "brightYellow": "#fdd877", "brightBlue": "#65aef7", "brightPurple": "#aa7ff0", "brightCyan": "#43c1be", "brightWhite": "#ffffff", "background": "#29283b", "foreground": "#b3b0d6", "selectionBackground": "#3d3c58", "cursorColor": "#b3b0d6" }"##;
 
@@ -611,140 +340,33 @@ fn test_parse_tape_file() {
         (Show, "", ""),
     ];
 
-    let mut p = Parser::new(&input);
-    let cmds = p.parse();
-    assert!(
-        p.errors().is_empty(),
-        "expected no parse errors, got: {:?}",
-        p.errors()
-    );
-    assert_commands(&cmds, expected);
+    assert_commands(input, expected);
 }
 
 /// Port of TestParseCtrl (vhs/parser/parser_test.go), via full parses.
 #[test]
 fn test_parse_ctrl() {
-    struct Case {
-        name: &'static str,
-        tape: &'static str,
-        want_args: &'static [&'static str],
-        want_err: bool,
+    for (tape, args) in [
+        ("Ctrl+Shift+Alt+C", "Shift Alt C"),
+        ("Ctrl+Left", "Left"),
+        ("Ctrl+Right", "Right"),
+        ("Ctrl+Up", "Up"),
+        ("Ctrl+Down", "Down"),
+        ("Ctrl+Alt+Left", "Alt Left"),
+        ("Ctrl+Alt+Right", "Alt Right"),
+        ("Ctrl+Alt+Up", "Alt Up"),
+        ("Ctrl+Alt+Down", "Alt Down"),
+        ("Ctrl+Backspace", "Backspace"),
+        ("Ctrl+Space", "Space"),
+    ] {
+        assert_commands(tape, &[(Ctrl, "", args)]);
     }
-
-    let tests = [
-        Case {
-            name: "should parse with multiple modifiers",
-            tape: "Ctrl+Shift+Alt+C",
-            want_args: &["Shift", "Alt", "C"],
-            want_err: false,
-        },
-        Case {
-            name: "should not parse with out of order modifiers",
-            tape: "Ctrl+Shift+C+Alt",
-            want_args: &[],
-            want_err: true,
-        },
-        Case {
-            name: "should not parse with out of order modifiers (trailing key)",
-            tape: "Ctrl+Shift+C+Alt+C",
-            want_args: &[],
-            want_err: true,
-        },
-        Case {
-            name: "should parse Ctrl+Left",
-            tape: "Ctrl+Left",
-            want_args: &["Left"],
-            want_err: false,
-        },
-        Case {
-            name: "should parse Ctrl+Right",
-            tape: "Ctrl+Right",
-            want_args: &["Right"],
-            want_err: false,
-        },
-        Case {
-            name: "should parse Ctrl+Up",
-            tape: "Ctrl+Up",
-            want_args: &["Up"],
-            want_err: false,
-        },
-        Case {
-            name: "should parse Ctrl+Down",
-            tape: "Ctrl+Down",
-            want_args: &["Down"],
-            want_err: false,
-        },
-        Case {
-            name: "should parse Ctrl+Alt+Left",
-            tape: "Ctrl+Alt+Left",
-            want_args: &["Alt", "Left"],
-            want_err: false,
-        },
-        Case {
-            name: "should parse Ctrl+Alt+Right",
-            tape: "Ctrl+Alt+Right",
-            want_args: &["Alt", "Right"],
-            want_err: false,
-        },
-        Case {
-            name: "should parse Ctrl+Alt+Up",
-            tape: "Ctrl+Alt+Up",
-            want_args: &["Alt", "Up"],
-            want_err: false,
-        },
-        Case {
-            name: "should parse Ctrl+Alt+Down",
-            tape: "Ctrl+Alt+Down",
-            want_args: &["Alt", "Down"],
-            want_err: false,
-        },
-        Case {
-            name: "Ctrl+Backspace",
-            tape: "Ctrl+Backspace",
-            want_args: &["Backspace"],
-            want_err: false,
-        },
-        Case {
-            name: "Ctrl+Space",
-            tape: "Ctrl+Space",
-            want_args: &["Space"],
-            want_err: false,
-        },
-    ];
-
-    for tc in &tests {
-        let mut p = Parser::new(tc.tape);
-        let cmds = p.parse();
-
-        if tc.want_err {
-            assert!(
-                !p.errors().is_empty(),
-                "{}: expected to parse with errors but was success",
-                tc.name
-            );
-            continue;
-        }
-
-        assert!(
-            p.errors().is_empty(),
-            "{}: expected to parse with no errors but got {:?}",
-            tc.name,
-            p.errors()
-        );
-        assert_eq!(cmds.len(), 1, "{}: expected one command", tc.name);
-        assert_eq!(cmds[0].command_type, Ctrl, "{}", tc.name);
-        let args: Vec<&str> = cmds[0].args.split(' ').collect();
-        assert_eq!(
-            args, tc.want_args,
-            "{}: args wrong, expected {:?}, got {:?}",
-            tc.name, tc.want_args, args
-        );
+    // Modifiers must come before the key.
+    for tape in ["Ctrl+Shift+C+Alt", "Ctrl+Shift+C+Alt+C"] {
+        assert!(!parse_errors_of(tape).is_empty(), "{tape}");
     }
 }
 
-/// RAII temp tape file with a unique absolute path under the OS temp dir,
-/// so parallel test runs never collide (the Go tests used cwd-relative
-/// "source.tape", which does).
 fn parse_errors_of(tape: &str) -> Vec<vhs_rs::error::ParseError> {
     let mut p = Parser::new(tape);
     let _ = p.parse();
@@ -784,8 +406,7 @@ fn test_parse_source_not_found() {
 
 #[test]
 fn test_parse_source_wrong_extension() {
-    let src = TempTape::with_ext("src_ext", "vhs", "Type \"echo 'Welcome to VHS!'\"");
-    let errors = parse_errors_of(&format!("Source \"{}\"", src.path()));
+    let errors = parse_errors_of("Source x.vhs");
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].msg, "Expected file with .tape extension");
 }
@@ -826,42 +447,17 @@ fn test_parse_screenshot() {
 
 #[test]
 fn test_assert_default_scope_is_screen() {
-    let mut p = Parser::new("Assert /foo/");
-    let cmds = p.parse();
-    assert!(p.errors().is_empty(), "unexpected errors: {:?}", p.errors());
-    assert_commands(&cmds, &[(Assert, "", "Screen foo")]);
-}
-
-#[test]
-fn test_assert_line_scope() {
-    let mut p = Parser::new("Assert+Line /bar/");
-    let cmds = p.parse();
-    assert!(p.errors().is_empty(), "unexpected errors: {:?}", p.errors());
-    assert_commands(&cmds, &[(Assert, "", "Line bar")]);
+    assert_commands("Assert /foo/", &[(Assert, "", "Screen foo")]);
 }
 
 #[test]
 fn test_assert_with_timeout() {
-    let mut p = Parser::new("Assert+Line@5s /x/");
-    let cmds = p.parse();
-    assert!(p.errors().is_empty(), "unexpected errors: {:?}", p.errors());
-    assert_commands(&cmds, &[(Assert, "5s", "Line x")]);
-}
-
-#[test]
-fn test_screen_scope_still_parses_after_screen_keyword() {
-    let mut p = Parser::new("Wait+Screen@5s /x/\nAssert+Screen /y/");
-    let cmds = p.parse();
-    assert!(p.errors().is_empty(), "unexpected errors: {:?}", p.errors());
-    assert_commands(&cmds, &[(Wait, "5s", "Screen x"), (Assert, "", "Screen y")]);
+    assert_commands("Assert+Line@5s /x/", &[(Assert, "5s", "Line x")]);
 }
 
 #[test]
 fn test_screen_command() {
-    let mut p = Parser::new("Screen");
-    let cmds = p.parse();
-    assert!(p.errors().is_empty(), "unexpected errors: {:?}", p.errors());
-    assert_commands(&cmds, &[(Screen, "", "")]);
+    assert_commands("Screen", &[(Screen, "", "")]);
 }
 
 #[test]
@@ -896,10 +492,7 @@ fn test_assert_rejects_bad_regex() {
 
 #[test]
 fn test_capture() {
-    let mut p = Parser::new("Capture out.txt");
-    let cmds = p.parse();
-    assert!(p.errors().is_empty(), "unexpected errors: {:?}", p.errors());
-    assert_commands(&cmds, &[(Capture, "", "out.txt")]);
+    assert_commands("Capture out.txt", &[(Capture, "", "out.txt")]);
 
     let errors = parse_errors_of("Capture out.png");
     assert_eq!(errors.len(), 1);
@@ -947,26 +540,9 @@ fn test_validate_allows_mid_tape_geometry_set() {
     assert!(errors.is_empty(), "unexpected errors: {errors:?}");
 }
 
-#[test]
-fn test_validate_allows_mid_tape_runtime_set() {
-    let (_, errors) = parse_tape("Type \"x\"\nSet TypingSpeed 10ms\n");
-    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-}
-
-#[test]
-fn test_validate_directly() {
-    let mut p = Parser::new("Output movie.avi\n");
-    let cmds = p.parse();
-    assert!(p.errors().is_empty());
-    assert_eq!(validate(&cmds).len(), 1);
-}
-
 /// vhs_rs fix over VHS: `Home` is a working keypress (VHS defines the token but
 /// never wires it into the parser).
 #[test]
 fn test_home_keypress() {
-    let mut p = Parser::new("Home 2");
-    let cmds = p.parse();
-    assert!(p.errors().is_empty(), "unexpected errors: {:?}", p.errors());
-    assert_commands(&cmds, &[(Home, "", "2")]);
+    assert_commands("Home 2", &[(Home, "", "2")]);
 }

@@ -320,7 +320,7 @@ mod tests {
         (bytes, frames)
     }
 
-    fn delays(frames: &[Frame]) -> Vec<u16> {
+    fn delays(frames: &[Frame<'_>]) -> Vec<u16> {
         frames.iter().map(|f| f.delay).collect()
     }
 

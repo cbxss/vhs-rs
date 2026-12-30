@@ -2,9 +2,12 @@
 //! the files a session leaves behind.
 
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 use serde_json::{Value, json};
+
+mod common;
+use common::{scratch, vhs_rs};
 
 struct Client {
     child: Child,
@@ -15,7 +18,7 @@ struct Client {
 
 impl Client {
     fn start(dir: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vhs-rs"))
+        let mut child = vhs_rs()
             .arg("mcp")
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -60,12 +63,6 @@ impl Client {
         assert!(!is_error, "{name}: {content}");
         content["text"].as_str().unwrap_or_default().to_string()
     }
-}
-
-fn scratch(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("vhs_rs-mcp-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 #[test]

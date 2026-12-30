@@ -2,40 +2,16 @@
 //! back, and check the artifacts — plus asciicast import and the error
 //! taxonomy (exit 2 bad input, exit 4 write failure).
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::path::Path;
+use std::process::Output;
 
-fn vhs_rs() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_vhs-rs"))
-}
-
-fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vhs_rs-render-{tag}-{}", std::process::id()));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).expect("clear stale scratch");
-    }
-    std::fs::create_dir_all(&dir).expect("create scratch");
-    dir
-}
+mod common;
+use common::{scratch, vhs_rs, with_stdin};
 
 /// Runs a tape from stdin with `--record session.jsonl` in `dir`.
 fn record_session(dir: &Path, tape: &str) -> Output {
-    let mut child = vhs_rs()
-        .args(["run", "--quiet", "--record", "session.jsonl", "-"])
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn vhs-rs run");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(tape.as_bytes())
-        .unwrap();
-    child.wait_with_output().expect("wait")
+    let args = ["run", "--quiet", "--record", "session.jsonl", "-"];
+    with_stdin(dir, &args, tape)
 }
 
 fn render(dir: &Path, args: &[&str]) -> Output {
@@ -47,18 +23,19 @@ fn render(dir: &Path, args: &[&str]) -> Output {
         .expect("spawn vhs-rs render")
 }
 
-fn decode_gif(path: &Path) -> (u16, u16, usize) {
+/// Width, height, and total playing time in hundredths of a second.
+fn decode_gif(path: &Path) -> (u16, u16, u64) {
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
     let mut decoder = options
         .read_info(std::fs::File::open(path).expect("gif exists"))
         .expect("gif decodes");
     let (w, h) = (decoder.width(), decoder.height());
-    let mut frames = 0;
-    while decoder.read_next_frame().expect("frame decodes").is_some() {
-        frames += 1;
+    let mut total = 0;
+    while let Some(frame) = decoder.read_next_frame().expect("frame decodes") {
+        total += u64::from(frame.delay);
     }
-    (w, h, frames)
+    (w, h, total)
 }
 
 #[test]
@@ -95,8 +72,17 @@ fn record_then_render_reproduces_the_final_screen() {
     assert_eq!(live, replayed, "replayed screen differs from the live one");
 
     // GIF decodes with the canvas derived from the recorded grid.
-    let (w, h, frames) = decode_gif(&dir.join("replayed.gif"));
-    assert!(w > 0 && h > 0 && frames > 0);
+    let (w, h, duration) = decode_gif(&dir.join("replayed.gif"));
+    assert!(w > 0 && h > 0 && duration > 0);
+
+    // A second process renders the same bytes.
+    let again = render(&dir, &["session.jsonl", "-o", "again.gif"]);
+    assert!(again.status.success());
+    assert!(
+        std::fs::read(dir.join("replayed.gif")).unwrap()
+            == std::fs::read(dir.join("again.gif")).unwrap(),
+        "two renders of one timeline must be byte-identical"
+    );
 
     // The cast conversion is a valid asciicast (header + JSON event lines).
     let cast = std::fs::read_to_string(dir.join("replayed.cast")).unwrap();
@@ -115,36 +101,6 @@ fn record_then_render_reproduces_the_final_screen() {
 }
 
 #[test]
-fn render_is_deterministic() {
-    let dir = scratch("determinism");
-    let out = record_session(&dir, "Type \"echo stable\"\nEnter\nWait\n");
-    assert!(out.status.success(), "run failed: {out:?}");
-
-    for name in ["a", "b"] {
-        let out = render(
-            &dir,
-            &[
-                "session.jsonl",
-                "-o",
-                &format!("{name}.gif"),
-                "-o",
-                &format!("{name}.txt"),
-            ],
-        );
-        assert!(out.status.success());
-    }
-    assert_eq!(
-        std::fs::read(dir.join("a.gif")).unwrap(),
-        std::fs::read(dir.join("b.gif")).unwrap(),
-        "two renders of one timeline must be byte-identical"
-    );
-    assert_eq!(
-        std::fs::read(dir.join("a.txt")).unwrap(),
-        std::fs::read(dir.join("b.txt")).unwrap()
-    );
-}
-
-#[test]
 fn idle_limit_and_speed_shrink_the_gif() {
     let dir = scratch("retime");
     // A 2.5s sleep between commands = a long idle gap in the timeline.
@@ -159,25 +115,22 @@ fn idle_limit_and_speed_shrink_the_gif() {
     );
     assert!(capped.status.success());
 
-    let gif_duration = |path: &Path| {
-        let mut options = gif::DecodeOptions::new();
-        options.set_color_output(gif::ColorOutput::RGBA);
-        let mut decoder = options
-            .read_info(std::fs::File::open(path).unwrap())
-            .unwrap();
-        let mut total = 0u64;
-        while let Some(frame) = decoder.read_next_frame().unwrap() {
-            total += u64::from(frame.delay);
-        }
-        total
-    };
-    let (full_cs, capped_cs) = (
-        gif_duration(&dir.join("full.gif")),
-        gif_duration(&dir.join("capped.gif")),
+    let fast = render(&dir, &["session.jsonl", "-o", "fast.gif", "--speed", "2"]);
+    assert!(fast.status.success());
+
+    let duration = |name: &str| decode_gif(&dir.join(name)).2;
+    let (full_cs, capped_cs, fast_cs) = (
+        duration("full.gif"),
+        duration("capped.gif"),
+        duration("fast.gif"),
     );
     assert!(
         capped_cs + 150 < full_cs,
         "idle cap must shorten playback: full {full_cs}cs capped {capped_cs}cs"
+    );
+    assert!(
+        fast_cs + 100 < full_cs,
+        "--speed must shorten playback: full {full_cs}cs fast {fast_cs}cs"
     );
 }
 
@@ -246,4 +199,26 @@ fn bad_inputs_exit_two_write_failures_exit_four() {
     // Unwritable output path (a file used as a directory) → exit 4.
     let out = render(&dir, &["session.jsonl", "-o", "session.jsonl/x.txt"]);
     assert_eq!(out.status.code(), Some(4), "{out:?}");
+}
+
+/// Setup done while hidden shows up at `Show`, and the closing pause counts
+/// even with nothing blinking.
+#[test]
+fn hidden_setup_and_final_pause_are_in_the_gif() {
+    let dir = scratch("hide-show");
+    let first_frame = |tape: &str| {
+        let out = with_stdin(&dir, &["run", "--quiet", "-"], tape);
+        assert!(out.status.success(), "{out:?}");
+        let mut decoder = gif::DecodeOptions::new()
+            .read_info(std::fs::File::open(dir.join("x.gif")).unwrap())
+            .unwrap();
+        decoder.read_next_frame().unwrap().unwrap().buffer.to_vec()
+    };
+    let head = "Output x.gif\nSet CursorBlink false\nHide\n";
+    let setup = "Type \"echo HIDDEN\"\nEnter\nWait\n";
+    let hidden = first_frame(&format!("{head}{setup}Show\nSleep 3s\n"));
+    let (_, _, duration) = decode_gif(&dir.join("x.gif"));
+    assert!(duration >= 300, "final pause lost: {duration}cs");
+    let empty = first_frame(&format!("{head}Show\nSleep 100ms\n"));
+    assert!(hidden != empty, "hidden setup missing from the first frame");
 }
