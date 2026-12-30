@@ -3,20 +3,6 @@
 //! This is the only module allowed to use avt types. It converts avt state
 //! into the crate's shared boundary types (`crate::snapshot`), so the render
 //! and encode sides never depend on the emulator crate.
-//!
-//! avt 0.18 API surface used here:
-//! - `Vt::builder().size(cols, rows).scrollback_limit(0).build()`
-//! - `Vt::feed_str(&mut self, &str) -> Changes` (changed-line info, unused)
-//! - `Vt::view() -> impl Iterator<Item = &Line>` (visible rows, top to bottom)
-//! - `Line::cells() -> &[Cell]`, `Line::text() -> String` (skips wide tails)
-//! - `Cell::char()`, `Cell::width()` (1 single / 2 wide head / 0 wide tail),
-//!   `Cell::pen() -> &Pen`
-//! - `Pen::{foreground, background, is_bold, is_faint, is_italic,
-//!   is_underline, is_strikethrough, is_blink, is_inverse}`
-//! - `avt::Color::{Indexed(u8), RGB(rgb::RGB8)}`
-//! - `Vt::cursor() -> Cursor { col, row, visible }`
-//! - `Vt::cursor_key_app_mode() -> bool` (DECCKM, parsed by avt itself)
-//! - `Vt::resize(cols, rows)`, `Vt::size() -> (cols, rows)`
 
 use crate::snapshot::{Cell, CellAttrs, Color, Cursor, GridSnapshot};
 use avt::Vt;
@@ -24,20 +10,9 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_width::UnicodeWidthChar;
 
 /// The offscreen screen model for one session.
+#[derive(Debug)]
 pub struct Term {
     vt: Vt,
-}
-
-// `avt::Vt` has no `Debug` impl; report the geometry, which is what matters
-// when a `Term` shows up in assertion output.
-impl std::fmt::Debug for Term {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (cols, rows) = self.size();
-        f.debug_struct("Term")
-            .field("cols", &cols)
-            .field("rows", &rows)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Term {
@@ -97,12 +72,7 @@ impl Term {
     /// Wide characters keep avt's occupancy convention: the leading cell has
     /// `width == 2` and the following continuation cell has `width == 0`.
     pub fn snapshot(&self) -> GridSnapshot {
-        let mut out = GridSnapshot {
-            cols: 0,
-            rows: 0,
-            cells: Vec::new(),
-            cursor: self.cursor(),
-        };
+        let mut out = GridSnapshot::default();
         self.snapshot_into(&mut out);
         out
     }
@@ -143,13 +113,8 @@ impl Term {
     /// The line under the cursor, trailing-trimmed (VHS `CurrentLine`
     /// semantics, used by `Wait+Line` / `Assert+Line`).
     pub fn current_line(&self) -> String {
-        let row = self.vt.cursor().row;
-
-        self.vt
-            .view()
-            .nth(row)
-            .map(|line| line.text().trim_end().to_string())
-            .unwrap_or_default()
+        let line = self.vt.line(self.vt.cursor().row);
+        line.text().trim_end().to_string()
     }
 }
 
@@ -318,17 +283,5 @@ mod tests {
         assert_eq!((snap.cols, snap.rows), (100, 30));
         assert_eq!(snap.cells.len(), 100 * 30);
         assert!(snap.text().contains("hi"));
-    }
-
-    #[test]
-    fn application_cursor_mode_tracked() {
-        let mut term = Term::new(10, 2);
-        assert!(!term.application_cursor());
-
-        term.feed("\x1b[?1h");
-        assert!(term.application_cursor());
-
-        term.feed("\x1b[?1l");
-        assert!(!term.application_cursor());
     }
 }

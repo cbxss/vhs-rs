@@ -2,8 +2,7 @@
 
 Keep `Cargo.toml`, `Cargo.lock`, the SDK manifest and all four platform manifests (including optional dependency pins)
 at the same version. Commit all runtime changes and test fixtures required by
-the full suite before tagging. The repository may contain unrelated local work;
-review the final commit contents explicitly.
+the full suite before tagging.
 
 ## Local build and verification
 
@@ -36,41 +35,24 @@ Cargo, rustc, or a global vhs-rs. No test packages are published.
 `test:release` tests publication ordering, retries and integrity failures using
 a fake npm executable. It never contacts npm. The default `npm test` runs both.
 
-## First publication (one-time account setup)
+## Publishing
 
-The package names are `@cbxss/vhs-rs` and `@cbxss/vhs-rs-<platform>` for
-`linux-x64`, `linux-arm64`, `darwin-arm64` and `darwin-x64` (see
-`npm/scripts/platforms.mjs`). `linux-arm64` and `darwin-x64` are new in 0.4.0.
-Trusted publishing only works for a package that already exists, so their first
-publication needs a token that may create packages in the scope. The publishing account must
-have access to the `@cbxss` scope. This checkout does not contain credentials.
+Pushing a `v<version>` tag runs the verification workflow, then publishes the
+platform packages, the SDK, the Rust crate and the GitHub installer archives.
+To inspect the exact npm packages without publishing, download a run's
+`release-*` artifacts into separate directories under `release-artifacts/` and
+run `node npm/scripts/publish.mjs release-artifacts`.
 
-1. Run CI on the reviewed commit and require all four verification
-   jobs to pass. Each runs the full Rust suite and installed package tests on
-   Node 22 and 24. Download the four `release-*`
-   artifacts into separate directories under `release-artifacts/`.
-2. Inspect the exact packages without publishing:
-   `node npm/scripts/publish.mjs release-artifacts`.
-   It requires every binary, matching versions, and identical SDK tarballs
-   from all builds.
-3. In an authenticated terminal, run `npm login` and `npm whoami`. Publish the
-   platform tarballs first, then the SDK tarball, using
-   `npm publish <tarball> --access public`. Complete npm's authentication/2FA
-   steps as prompted. For accounts already configured for unattended publishing,
-   `node npm/scripts/publish.mjs release-artifacts --publish` performs the ordered
-   publish with integrity checks. The script itself does not handle interactive
-   authentication prompts.
-4. Configure a trusted publisher in npm for **each** package: GitHub owner
-   `cbxss`, repository `vhs-rs`, workflow filename `release.yml`. Allow direct
-   `npm publish`. This setup follows the first authenticated publication because
-   it is configured on the package settings page.
-5. Future `v<version>` tags run the verification workflow before publishing the
-   platform packages, then the SDK, then the GitHub installer archives. Release
-   jobs use Node 24, npm 11.16.0 and `id-token: write` for OIDC. No stored npm
-   publishing token is needed for that configured workflow. Alternatively, set
-   the encrypted `NPM_PUBLISH` repository secret to a token with publishing
-   access to all packages. The publishing step supplies it through a
-   temporary npm config and removes that config when the step exits.
+npm authentication is either the encrypted `NPM_PUBLISH` repository secret (a
+token with publishing access to all packages, passed through a temporary npm
+config) or, without that secret, a trusted publisher configured for **each**
+package: GitHub owner `cbxss`, repository `vhs-rs`, workflow filename
+`release.yml`, no environment name, direct `npm publish` allowed.
+
+Trusted publishing only works for a package that already exists. To add a
+platform to `npm/scripts/platforms.mjs`, publish its first version with a token
+that may create packages in the `@cbxss` scope, then configure its trusted
+publisher.
 
 The publish script verifies already-published versions by tarball integrity and
 skips only identical contents. It checks registry visibility before advancing
@@ -84,19 +66,18 @@ GitHub only allows reruns for 30 days. If the original run is older, dispatch
 `release.yml` from the current branch with its original Release run ID:
 
 ```sh
-gh workflow run release.yml -f source-run-id=34643339627
+gh workflow run release.yml -f source-run-id=<run id>
 ```
 
-Recovery requires a completed tag-push Release run, successful Linux and macOS
-verification, and a tag that still points at the original commit. It downloads
+Recovery requires a completed tag-push Release run, successful verification of
+every current platform, and a tag that still points at the original commit. It downloads
 that run's retained artifacts and checks out that commit for publication; it
 does not rebuild. Existing npm packages and GitHub assets must match exactly.
 Expired artifacts cannot be recovered this way.
 
 An npm `E404` during publication can mean the OIDC exchange was rejected, even
 when the package exists. Publishing logs include npm's verbose OIDC diagnostics.
-Check the trusted publisher settings for all packages: `cbxss`, `vhs-rs`,
-`release.yml`, no environment name, and direct `npm publish` allowed. Newly
+Check the trusted publisher settings above for all packages. Newly
 configured publishers expire if their first successful publish does not happen
 within two days; recreate an expired configuration. Without `NPM_PUBLISH`, the
 workflow uses OIDC without a token-auth `.npmrc`. With the secret present, npm
@@ -116,7 +97,7 @@ checksums must match before a retry is skipped. Registry errors other than an
 exact-version 404 stop publication.
 
 The release workflow uses the encrypted `CARGO_REGISTRY_TOKEN` secret when
-present, matching the Eoka publishing setup. Without it, configure a crates.io
+present. Without it, configure a crates.io
 trusted publisher for GitHub owner `cbxss`, repository `vhs-rs`, workflow
 `release.yml`, and no environment name. The pinned official authentication
 action obtains and later revokes a temporary token. Tokens are never stored in
@@ -125,22 +106,20 @@ the encrypted `NPM_PUBLISH` secret described above.
 
 The workflow validates crate identity and selects authentication before npm
 publication. Upload order is platform npm packages, SDK, Rust crate, then GitHub
-assets. Legacy source commits without the crate publisher retain their original
-npm/GitHub-only recovery path. Modern releases missing a crate or receipt fail.
+assets. Releases missing a crate or receipt fail.
 
 After publication, Linux and macOS jobs freshly install through npm, the pinned
 GitHub installer, and `cargo install --locked --version <version> vhs-rs`. They
 compare npm/installer binary hashes to the original artifact, run the full SDK
 suite against the registry installation, and execute the public examples using
-the installer and Cargo-built binaries. A release is complete only when both
-installation jobs pass. Recover partial publication with its original artifacts;
+the installer and Cargo-built binaries. A release is complete only when all
+four installation jobs pass. Recover partial publication with its original artifacts;
 do not rebuild and overwrite a version.
 
 For a new release, date its `CHANGELOG.md` entry, update Cargo and all npm manifests and exact binary pins,
 run the full CI matrix, and tag the reviewed merged commit. Test fixtures derive
-current versions from manifests; historical recovery fixtures stay historical.
-The earlier 0.3.1 recovery skipped npm uploads and did not prove fresh OIDC
-publication. Check registry bindings or tokens before tagging.
+current versions from manifests. Fresh OIDC publication to npm is still
+unproven (0.4.0 was published with the token). Check registry bindings or tokens before tagging.
 
 Try a workflow change with a prerelease first: version `0.4.0-rc.1`, tag
 `v0.4.0-rc.1`. npm publishes it as `next` and GitHub marks it a prerelease, so

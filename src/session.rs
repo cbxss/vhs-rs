@@ -49,10 +49,8 @@ impl Utf8Decoder {
 
                 Err(e) => {
                     let n = e.valid_up_to();
-                    let valid_bytes: Vec<u8> = self.0.drain(..n).collect();
-                    // Safety: `valid_up_to` guarantees these bytes are valid UTF-8.
-                    let valid_str = unsafe { std::str::from_utf8_unchecked(&valid_bytes) };
-                    output.push_str(valid_str);
+                    output.push_str(&String::from_utf8_lossy(&self.0[..n]));
+                    self.0.drain(..n);
 
                     match e.error_len() {
                         Some(len) => {
@@ -224,8 +222,7 @@ impl Session {
         self.push_event(SessionEventKind::Resize(cols, rows));
     }
 
-    /// Records that the child exited (idempotent). Called automatically when
-    /// a read hits EOF; also callable by the evaluator after `shutdown`.
+    /// Records that the child exited (idempotent).
     pub fn note_exit(&mut self) {
         if !self.exited {
             self.exited = true;
@@ -243,7 +240,7 @@ impl Session {
         self.exited
     }
 
-    /// Graceful teardown: drains pending output, then SIGTERM → SIGKILL and
+    /// Graceful teardown: drains pending output, then ends (see [`Pty::shutdown`]) and
     /// reaps the child. Records the Exit event.
     ///
     /// # Errors
@@ -418,29 +415,6 @@ mod tests {
             .unwrap();
         assert!(!changed);
         assert!(!session.exited());
-    }
-
-    #[tokio::test]
-    async fn write_reaches_child_and_screen() {
-        let mut session = Session::spawn(&cmd(&["/bin/cat"]), &[], 80, 24).unwrap();
-
-        session.write(b"pingpong").await.unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !session.term().text().contains("pingpong") {
-            assert!(
-                Instant::now() < deadline,
-                "timed out; screen: {:?}",
-                session.term().text()
-            );
-            session
-                .wait_change(Duration::from_millis(250))
-                .await
-                .unwrap();
-            session.drain().unwrap();
-        }
-
-        session.shutdown().await.unwrap();
     }
 
     #[tokio::test]

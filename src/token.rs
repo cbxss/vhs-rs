@@ -4,9 +4,6 @@
 //! `Capture`, `Screen`, and a working `Home` keyword (VHS defines the token
 //! but never wires it up).
 
-use std::collections::HashMap;
-use std::sync::LazyLock;
-
 /// A token's type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenType {
@@ -184,20 +181,14 @@ const KEYWORDS: &[(TokenType, &str)] = &[
     (TokenType::Screen, "Screen"),
 ];
 
-static KEYWORD_LOOKUP: LazyLock<HashMap<&'static str, TokenType>> =
-    LazyLock::new(|| KEYWORDS.iter().map(|&(t, s)| (s, t)).collect());
-
-static KEYWORD_NAMES: LazyLock<HashMap<TokenType, &'static str>> =
-    LazyLock::new(|| KEYWORDS.iter().map(|&(t, s)| (t, s)).collect());
-
 /// Maps keyword strings to token types. Bare words that aren't keywords are strings.
 pub fn lookup_identifier(ident: &str) -> TokenType {
     match ident {
         "true" | "false" => TokenType::Boolean,
-        _ => KEYWORD_LOOKUP
-            .get(ident)
-            .copied()
-            .unwrap_or(TokenType::String),
+        _ => KEYWORDS
+            .iter()
+            .find(|(_, name)| *name == ident)
+            .map_or(TokenType::String, |(t, _)| *t),
     }
 }
 
@@ -263,8 +254,10 @@ impl TokenType {
             Json => "JSON",
             Regex => "REGEX",
             Boolean => "BOOLEAN",
-            _ => KEYWORD_NAMES
-                .get(self)
+            _ => KEYWORDS
+                .iter()
+                .find(|(t, _)| t == self)
+                .map(|(_, name)| *name)
                 .expect("keyword variant missing from KEYWORDS table"),
         }
     }

@@ -44,11 +44,6 @@ pub fn keypress_bytes(t: TokenType, application_cursor: bool) -> Option<&'static
     Some(bytes)
 }
 
-/// xterm modifier parameter: 1 + shift·1 + alt·2 + ctrl·4.
-fn xterm_modifier(shift: bool, alt: bool, ctrl: bool) -> u8 {
-    1 + (shift as u8) + (alt as u8) * 2 + (ctrl as u8) * 4
-}
-
 /// Bytes for a `Ctrl+...` chord, given VHS's Ctrl args format: modifiers
 /// then key, space-separated ("C", "Shift C", "Shift Alt C", "Right", ...).
 /// Ctrl itself is implicit. Unknown keys yield an empty vector.
@@ -71,7 +66,8 @@ pub fn ctrl_bytes(args: &str) -> Vec<u8> {
         }
     }
 
-    let modifier = xterm_modifier(shift, alt, true);
+    // xterm modifier parameter: 1 + shift + 2 * alt + 4 * ctrl.
+    let modifier = 5 + u8::from(shift) + 2 * u8::from(alt);
 
     // Arrows and Home/End: CSI 1;<mod> <final>.
     let csi_final = match key {
@@ -102,30 +98,19 @@ pub fn ctrl_bytes(args: &str) -> Vec<u8> {
     }
 
     // Control characters.
-    let ctrl_char: Option<u8> = match key {
-        "Space" | "@" => Some(0x00),
-        "[" => Some(0x1b),
-        "\\" => Some(0x1c),
-        "]" => Some(0x1d),
-        "^" => Some(0x1e),
-        "-" | "_" => Some(0x1f),
-        "?" => Some(0x7f),
-        _ => {
-            let mut chars = key.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) if c.is_ascii_alphabetic() => {
-                    Some((c.to_ascii_uppercase() as u8) & 0x1f)
-                }
-                _ => None,
-            }
-        }
+    let ctrl_char = match key.as_bytes() {
+        b"Space" => 0x00,
+        b"-" => 0x1f,
+        b"?" => 0x7f,
+        &[c @ (b'@'..=b'_' | b'a'..=b'z')] => c & 0x1f,
+        _ => return Vec::new(),
     };
 
-    match ctrl_char {
-        // Alt is an ESC prefix on control characters.
-        Some(b) if alt => vec![0x1b, b],
-        Some(b) => vec![b],
-        None => Vec::new(),
+    // Alt is an ESC prefix on control characters.
+    if alt {
+        vec![0x1b, ctrl_char]
+    } else {
+        vec![ctrl_char]
     }
 }
 

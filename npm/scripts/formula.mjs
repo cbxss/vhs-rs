@@ -10,7 +10,6 @@ const base = `https://github.com/cbxss/vhs-rs/releases/download/${tag}`;
 async function source(platform) {
   const url = `${base}/vhs-rs-${targets[platform]}.tar.gz`;
   const response = await fetch(`${url}.sha256`);
-  if (response.status === 404) return undefined;
   if (!response.ok) throw new Error(`${url}.sha256: HTTP ${response.status}`);
   const sha = (await response.text()).split(/\s/)[0];
   if (!/^[0-9a-f]{64}$/.test(sha)) throw new Error(`Bad checksum for ${url}`);
@@ -24,9 +23,8 @@ async function system(name, os) {
     ["intel", "x64"],
   ]) {
     const entry = await source(`${os}-${arch}`);
-    if (entry) block += `    on_${cpu} do\n${entry}    end\n`;
+    block += `    on_${cpu} do\n${entry}    end\n`;
   }
-  if (!block) throw new Error(`${tag} has no ${os} binaries`);
   return `  on_${name} do\n${block}  end\n`;
 }
 

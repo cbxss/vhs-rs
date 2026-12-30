@@ -14,64 +14,62 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::cli::parse_timeout;
 use crate::encode::{cast, png, txt};
 use crate::error::ExitKind;
+use crate::evaluator::{require_ffmpeg, warn_missing_font};
 use crate::render::{RenderOptions, Renderer};
 use crate::replay::{self, ReplaySpec};
 use crate::snapshot::{SessionEvent, SessionEventKind};
 use crate::term::Term;
-use crate::theme::{self, Theme};
-use crate::timeline::{self, read_timeline};
+use crate::theme;
+use crate::timeline::{self, Timeline, TimelineHeader, read_timeline};
 
 const OUTPUT_FORMATS: &str = ".gif, .mp4, .webm, .png, .txt, .cast, or a frames/ directory";
 
-/// Everything `vhs-rs render` was asked to do (mirrors the CLI flags).
-#[derive(Debug)]
+/// `vhs-rs render`'s command line.
+#[derive(Debug, clap::Args)]
 pub struct RenderRequest {
-    /// Input timeline: `.jsonl` or `.cast`.
+    /// Recorded timeline: a vhs-rs .jsonl or an asciicast .cast (v2/v3)
     pub input: String,
-    /// Output paths; the extension picks the encoder
-    /// (`.gif`/`.mp4`/`.webm`/`.png`/`.txt`/`.cast`, or `dir/` for frames).
-    pub outputs: Vec<String>,
-    /// Theme override (builtin name or inline JSON). Overrides the recorded
-    /// theme *and* mutes recorded mid-run theme changes.
-    pub theme: Option<String>,
-    /// Cap on silent gaps between events.
-    pub idle_limit: Option<Duration>,
-    /// Playback speed override (delays divided by this).
-    pub speed: Option<f64>,
-    /// GIF frame-rate cap override (clamped to 50, like `Set Framerate`).
-    pub framerate: Option<f64>,
-    /// Font size override (the canvas re-derives from the grid).
-    pub font_size: Option<f32>,
-    pub quiet: bool,
-}
 
-/// A loaded timeline, normalized across input formats.
-pub(crate) struct Loaded {
-    pub(crate) cols: usize,
-    pub(crate) rows: usize,
-    pub(crate) render: RenderOptions,
-    pub(crate) theme: Theme,
-    pub(crate) theme_timeline: Vec<(Duration, Theme)>,
-    pub(crate) cursor_blink: bool,
-    pub(crate) max_fps: f64,
-    pub(crate) playback_speed: f64,
-    pub(crate) loop_offset: Option<f64>,
-    pub(crate) shell: Option<String>,
-    pub(crate) events: Vec<SessionEvent>,
-    /// Non-fatal reader notes (truncated line, skipped codes).
-    pub(crate) warning_list: Vec<String>,
+    /// Output path, repeatable; the extension picks the format
+    /// (.gif, .mp4, .webm, .png, .txt, .cast; a trailing / writes PNG frames).
+    /// Video needs ffmpeg
+    #[arg(short, long = "output", value_name = "PATH", required = true)]
+    pub outputs: Vec<String>,
+
+    /// Theme override: builtin name or inline JSON (mutes recorded mid-run
+    /// theme changes)
+    #[arg(long)]
+    pub theme: Option<String>,
+
+    /// Cap silent gaps between events (e.g. 2s) — agent thinking pauses
+    /// stop being GIF freeze-frames
+    #[arg(long, value_parser = parse_timeout, value_name = "DURATION")]
+    pub idle_limit: Option<Duration>,
+
+    /// Playback speed multiplier (delays divided by this)
+    #[arg(long)]
+    pub speed: Option<f64>,
+
+    /// GIF frame-rate cap (max 50)
+    #[arg(long)]
+    pub framerate: Option<f64>,
+
+    /// Font size override (the canvas re-derives from the recorded grid)
+    #[arg(long)]
+    pub font_size: Option<f32>,
+
+    /// Suppress warnings and progress output (errors are still printed)
+    #[arg(long)]
+    pub quiet: bool,
 }
 
 /// Runs the render; returns the process exit code (0 success, 2 bad
 /// input/usage, 4 output write failure).
 pub fn render(req: &RenderRequest) -> i32 {
     // Validate the request before doing any work.
-    if req.outputs.is_empty() {
-        eprintln!("vhs-rs: render needs at least one -o output ({OUTPUT_FORMATS})");
-        return ExitKind::Parse as i32;
-    }
     for out in &req.outputs {
         if let Err((kind, msg)) = check_output(out) {
             eprintln!("vhs-rs: {msg}");
@@ -80,7 +78,7 @@ pub fn render(req: &RenderRequest) -> i32 {
     }
     let theme_override = match &req.theme {
         None => None,
-        Some(spec) => match parse_theme(spec) {
+        Some(spec) => match theme::parse(spec) {
             Some(t) => Some(t),
             None => {
                 eprintln!("vhs-rs: unknown theme {spec:?} (builtin name or inline JSON)");
@@ -97,30 +95,30 @@ pub fn render(req: &RenderRequest) -> i32 {
         }
     };
     if !req.quiet {
-        for w in &loaded.warning_list {
+        for w in &loaded.warnings {
             eprintln!("vhs-rs: warning: {}: {w}", req.input);
         }
     }
 
     // Apply overrides.
     if let Some(t) = theme_override {
-        loaded.theme = t;
+        loaded.header.theme = t;
         loaded.theme_timeline.clear();
     }
     if let Some(fs) = req.font_size
         && fs > 0.0
     {
-        loaded.render.font_size = fs;
+        loaded.header.render.font_size = fs;
     }
     if let Some(s) = req.speed
         && s > 0.0
     {
-        loaded.playback_speed = s;
+        loaded.header.playback_speed = s;
     }
     if let Some(f) = req.framerate
         && f > 0.0
     {
-        loaded.max_fps = f.min(50.0);
+        loaded.header.max_fps = f.min(50.0);
     }
 
     // Retime: hidden spans always cut; idle gaps capped on request.
@@ -143,45 +141,45 @@ pub(crate) fn check_output(out: &str) -> Result<(), (ExitKind, String)> {
             format!("unsupported output {out}: expected one of {OUTPUT_FORMATS}"),
         ));
     }
-    crate::evaluator::require_ffmpeg(extension(out)).map_err(|msg| (ExitKind::Runtime, msg))
+    require_ffmpeg(extension(out)).map_err(|msg| (ExitKind::Runtime, msg))
 }
 
 /// Encodes already retimed `events` to every output.
 pub(crate) fn write_outputs(
-    loaded: &Loaded,
+    timeline: &Timeline,
     events: &[SessionEvent],
     outputs: &[String],
     quiet: bool,
 ) -> ExitKind {
+    let header = &timeline.header;
     let mut renderer = Renderer::for_grid(
-        loaded.render.clone(),
-        loaded.theme.clone(),
-        loaded.cols,
-        loaded.rows,
+        header.render.clone(),
+        header.theme.clone(),
+        header.cols,
+        header.rows,
     );
 
-    if let Some(name) = renderer.missing_font_family()
-        && !quiet
-    {
-        eprintln!(
-            "vhs-rs: warning: font {name:?} is not installed; using the built-in JetBrains Mono"
-        );
-    }
+    warn_missing_font(&renderer, quiet);
 
+    // The theme in effect at the end of the timeline (final frames).
+    let final_theme = timeline
+        .theme_timeline
+        .last()
+        .map_or(&header.theme, |(_, t)| t);
     let mut exit = ExitKind::Success;
     for out in outputs {
         let path = Path::new(out);
         let result = match extension(out) {
             ext @ (".gif" | ".mp4" | ".webm" | "/") => {
                 let spec = ReplaySpec {
-                    max_fps: loaded.max_fps,
-                    playback_speed: loaded.playback_speed,
-                    loop_offset: loaded.loop_offset,
-                    cursor_blink: loaded.cursor_blink,
-                    initial_theme: loaded.theme.clone(),
-                    theme_timeline: loaded.theme_timeline.clone(),
+                    max_fps: header.max_fps,
+                    playback_speed: header.playback_speed,
+                    loop_offset: header.loop_offset,
+                    cursor_blink: header.cursor_blink,
+                    initial_theme: header.theme.clone(),
+                    theme_timeline: timeline.theme_timeline.clone(),
                 };
-                let size = (loaded.cols, loaded.rows);
+                let size = (header.cols, header.rows);
                 if ext == ".gif" {
                     replay::encode_gif(path, &spec, &mut renderer, events, size)
                 } else {
@@ -189,20 +187,20 @@ pub(crate) fn write_outputs(
                 }
             }
             ".png" => {
-                let term = final_screen(events, loaded.cols, loaded.rows);
-                renderer.set_theme(loaded.final_theme());
+                let term = final_screen(events, header.cols, header.rows);
+                renderer.set_theme(final_theme.clone());
                 png::write_png(path, renderer.render(&term.snapshot()))
             }
             ".txt" => {
-                let term = final_screen(events, loaded.cols, loaded.rows);
+                let term = final_screen(events, header.cols, header.rows);
                 txt::write_capture(path, &term.text())
             }
             ".cast" => cast::write_cast(
                 path,
                 &cast::CastMeta {
-                    cols: loaded.cols,
-                    rows: loaded.rows,
-                    command: loaded.shell.clone(),
+                    cols: header.cols,
+                    rows: header.rows,
+                    command: Some(header.shell.clone()).filter(|s| !s.is_empty()),
                     title: None,
                     env: vec![("TERM".into(), "xterm-256color".into())],
                 },
@@ -224,15 +222,6 @@ pub(crate) fn write_outputs(
     }
 
     exit
-}
-
-impl Loaded {
-    /// The theme in effect at the end of the timeline (final frames).
-    fn final_theme(&self) -> Theme {
-        self.theme_timeline
-            .last()
-            .map_or_else(|| self.theme.clone(), |(_, t)| t.clone())
-    }
 }
 
 /// Feeds the (retimed) events through a fresh emulator and returns the final
@@ -257,51 +246,21 @@ fn extension(path: &str) -> &str {
     path.rfind('.').map_or("", |i| &path[i..])
 }
 
-pub(crate) fn parse_theme(spec: &str) -> Option<Theme> {
-    if spec.trim_start().starts_with('{') {
-        theme::from_json(spec).ok()
-    } else {
-        theme::load_builtin(spec)
-    }
-}
-
 /// Loads either input format into the normalized shape. `.cast` files carry
 /// no style metadata, so they get vhs_rs defaults (override with `--theme`
 /// etc.).
-fn load(input: &str) -> Result<Loaded, String> {
+fn load(input: &str) -> Result<Timeline, String> {
     match extension(input) {
-        ".jsonl" => {
-            let t = read_timeline(Path::new(input)).map_err(|e| e.to_string())?;
-            Ok(Loaded {
-                cols: t.header.cols,
-                rows: t.header.rows,
-                render: t.header.render,
-                theme: t.header.theme,
-                theme_timeline: t.theme_timeline,
-                cursor_blink: t.header.cursor_blink,
-                max_fps: t.header.max_fps,
-                playback_speed: t.header.playback_speed,
-                loop_offset: t.header.loop_offset,
-                shell: Some(t.header.shell),
-                events: t.events,
-                warning_list: t.warnings,
-            })
-        }
+        ".jsonl" => read_timeline(Path::new(input)).map_err(|e| e.to_string()),
         ".cast" => {
             let c = cast::read_cast(Path::new(input)).map_err(|e| e.to_string())?;
-            Ok(Loaded {
-                cols: c.cols,
-                rows: c.rows,
-                render: RenderOptions::default(),
-                theme: theme::default_theme(),
-                theme_timeline: Vec::new(),
-                cursor_blink: true,
-                max_fps: 50.0,
-                playback_speed: 1.0,
-                loop_offset: None,
-                shell: None,
+            let (theme, render) = (theme::default_theme(), RenderOptions::default());
+            Ok(Timeline {
+                header: TimelineHeader::plain(c.cols, c.rows, theme, render),
                 events: c.events,
-                warning_list: c.warnings,
+                theme_timeline: Vec::new(),
+                markers: Vec::new(),
+                warnings: c.warnings,
             })
         }
         other => Err(format!(

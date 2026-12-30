@@ -15,9 +15,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const version = JSON.parse(
   await readFile(join(root, "npm/vhs-rs/package.json")),
 ).version;
-const platform =
-  process.env.RELEASE_PLATFORM ??
-  `${process.platform === "darwin" ? "darwin" : "linux"}-${process.arch}`;
+const platform = process.env.RELEASE_PLATFORM;
 const target = targets[platform];
 if (!target || process.env.RELEASE_TAG !== `v${version}`)
   throw new Error("Invalid published release platform or tag");

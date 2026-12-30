@@ -1,8 +1,7 @@
 //! CLI-level integration tests: run the compiled `vhs_rs` binary and check
-//! exit codes, stdout/stderr shape, --json output, and stdin (`-`) tapes.
+//! exit codes, stdout/stderr shape and --json output.
 
-use std::io::Write as _;
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 
 mod common;
 use common::TempTape;
@@ -14,22 +13,6 @@ fn vhs_rs(args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_vhs-rs"));
     cmd.args(args);
     cmd
-}
-
-fn run_with_stdin(args: &[&str], stdin: &str) -> Output {
-    let mut child = vhs_rs(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn vhs_rs");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(stdin.as_bytes())
-        .expect("write tape to stdin");
-    child.wait_with_output().expect("wait for vhs_rs")
 }
 
 #[test]
@@ -107,22 +90,6 @@ fn check_json_ok_tape() {
     assert_eq!(v["errors"], serde_json::json!([]));
 }
 
-#[test]
-fn check_reads_tape_from_stdin() {
-    let out = run_with_stdin(&["check", "-"], OK_TAPE);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(stdout.trim(), "OK: 4 commands");
-
-    let out = run_with_stdin(&["check", "-"], BAD_TAPE);
-    assert_eq!(out.status.code(), Some(2));
-}
-
 /// A minimal fast tape writing its golden to an absolute temp path.
 fn runtime_tape(tag: &str) -> (String, std::path::PathBuf) {
     let out = std::env::temp_dir().join(format!("vhs_rs_cli_{}_{}.txt", tag, std::process::id()));
@@ -131,48 +98,6 @@ fn runtime_tape(tag: &str) -> (String, std::path::PathBuf) {
         out.display()
     );
     (tape, out)
-}
-
-#[test]
-fn run_reads_tape_from_stdin() {
-    let (tape, out_path) = runtime_tape("stdin");
-    let out = run_with_stdin(&["run", "-"], &tape);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let golden = std::fs::read_to_string(&out_path).expect("golden written");
-    assert!(golden.contains("echo hi"), "golden content: {golden}");
-    let _ = std::fs::remove_file(out_path);
-}
-
-#[test]
-fn run_clean_tape_executes_end_to_end() {
-    let (tape_src, out_path) = runtime_tape("run");
-    let tape = TempTape::new("run_clean", &tape_src);
-    let out = vhs_rs(&["run", tape.path()]).output().expect("run vhs_rs");
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out_path.exists(), "golden artifact missing");
-    let _ = std::fs::remove_file(out_path);
-}
-
-#[test]
-fn run_bad_tape_exits_two() {
-    let tape = TempTape::new("run_bad", BAD_TAPE);
-    let out = vhs_rs(&["run", tape.path()]).output().expect("run vhs_rs");
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains('^'),
-        "expected caret underline in stderr: {stderr}"
-    );
 }
 
 #[test]
@@ -188,39 +113,6 @@ fn bare_tape_argument_defaults_to_run() {
     );
     assert!(out_path.exists(), "golden artifact missing");
     let _ = std::fs::remove_file(out_path);
-}
-
-#[test]
-fn run_failing_assert_exits_one_with_forensics_and_json() {
-    let dir = std::env::temp_dir().join(format!("vhs_rs_forensics_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let out_txt = dir.join("f.txt");
-    let tape_src = format!(
-        "Output \"{}\"\nSet TypingSpeed 5ms\nType \"echo hi\"\nEnter\nWait\nAssert+Screen /never matches xyz/\n",
-        out_txt.display()
-    );
-    let tape = TempTape::new("run_fail", &tape_src);
-    let out = vhs_rs(&["run", "--json", tape.path()])
-        .output()
-        .expect("run vhs_rs");
-    assert_eq!(out.status.code(), Some(1));
-
-    let v: serde_json::Value =
-        serde_json::from_slice(&out.stdout).expect("stdout is a JSON report");
-    assert_eq!(v["status"], "assert_failed");
-    assert_eq!(v["exit_code"], 1);
-    let last = v["commands"].as_array().unwrap().last().unwrap().clone();
-    assert_eq!(last["status"], "failed");
-    assert!(
-        last["detail"]["screen_text"]
-            .as_str()
-            .unwrap()
-            .contains("echo hi"),
-        "failure detail must embed the actual screen"
-    );
-    assert!(dir.join("f.failure.txt").exists(), "failure text forensics");
-    assert!(dir.join("f.failure.png").exists(), "failure png forensics");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

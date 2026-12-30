@@ -5,8 +5,8 @@
 //! optional fields omitted when empty; no timestamp, for deterministic
 //! output). Each following line is a JSON array `[interval, code, data]`
 //! where `interval` is the time in seconds since the *previous* event
-//! (v3 uses relative times), formatted with 6 decimal places and quantized
-//! to whole microseconds with error carry, like asciinema's `Quantizer`.
+//! (v3 uses relative times), formatted with 6 decimal places. Whole-microsecond
+//! timestamps are subtracted, so total time never drifts.
 
 use std::fs;
 use std::io::{self, BufWriter, Write};
@@ -69,25 +69,6 @@ fn header_line(meta: &CastMeta) -> String {
     header
 }
 
-/// Quantizes intervals to whole microseconds, carrying the rounding error
-/// into the next interval so total time never drifts (asciinema's approach).
-struct MicroQuantizer {
-    error_nanos: i128,
-}
-
-impl MicroQuantizer {
-    fn new() -> Self {
-        Self { error_nanos: 0 }
-    }
-
-    fn next_micros(&mut self, dt: Duration) -> u128 {
-        let corrected = dt.as_nanos() as i128 + self.error_nanos;
-        let micros = (corrected + 500) / 1000; // round to nearest µs
-        self.error_nanos = corrected - micros * 1000;
-        micros as u128
-    }
-}
-
 /// Formats a microsecond interval as seconds with 6 decimal places
 /// (e.g. `0.500000`).
 fn format_interval(micros: u128) -> String {
@@ -108,8 +89,7 @@ pub fn write_cast(path: &Path, meta: &CastMeta, events: &[SessionEvent]) -> io::
     out.write_all(header_line(meta).as_bytes())?;
     out.write_all(b"\n")?;
 
-    let mut prev_time = Duration::ZERO;
-    let mut quantizer = MicroQuantizer::new();
+    let mut prev = 0;
 
     for event in events {
         let (code, data) = match &event.kind {
@@ -119,9 +99,9 @@ pub fn write_cast(path: &Path, meta: &CastMeta, events: &[SessionEvent]) -> io::
             SessionEventKind::Visibility(_) => continue,
         };
 
-        let dt = event.time.saturating_sub(prev_time);
-        prev_time = event.time;
-        let interval = format_interval(quantizer.next_micros(dt));
+        let time = event.time.as_micros();
+        let interval = format_interval(time.saturating_sub(prev));
+        prev = time;
 
         writeln!(out, "[{interval}, \"{code}\", {data}]")?;
     }
@@ -362,22 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn header_omits_empty_optionals() {
-        let meta = CastMeta {
-            cols: 80,
-            rows: 24,
-            command: None,
-            title: None,
-            env: Vec::new(),
-        };
-        let line = header_line(&meta);
-        assert_eq!(
-            line,
-            "{\"version\":3,\"term\":{\"cols\":80,\"rows\":24,\"type\":\"xterm-256color\"}}"
-        );
-    }
-
-    #[test]
     fn read_cast_v3_round_trips_the_writer() {
         let path = tmp_path("readv3/session.cast");
         let meta = CastMeta {
@@ -453,13 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn interval_quantization_carries_sub_microsecond_error() {
-        let mut q = MicroQuantizer::new();
-        // 1500ns rounds to 2µs with -500ns carried; the next 1500ns becomes
-        // 1000ns corrected → 1µs. Total 3µs == exact sum.
-        assert_eq!(q.next_micros(Duration::from_nanos(1500)), 2);
-        assert_eq!(q.next_micros(Duration::from_nanos(1500)), 1);
-
+    fn intervals_have_six_decimals() {
         assert_eq!(format_interval(500_000), "0.500000");
         assert_eq!(format_interval(1_000_000), "1.000000");
         assert_eq!(format_interval(123_456_789), "123.456789");

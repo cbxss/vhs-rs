@@ -10,10 +10,13 @@ use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
+use crate::cli::parse_timeout;
 use crate::command::Command;
-use crate::error::{ExitKind, ParseError};
-use crate::evaluator::{self, Engine, EngineSpec, Settings, StepFailure, WaitOutcome};
-use crate::parser::is_runtime_setting;
+use crate::error::{ExitKind, errors_json};
+use crate::evaluator::{
+    self, Engine, EngineSpec, Settings, StepFailure, check_require, with_deadline,
+};
+use crate::parser::{is_runtime_setting, starts_commands};
 use crate::report::{CommandStatus, ReportBuilder};
 use crate::resolve::{Resolved, resolve_commands};
 use crate::token::TokenType;
@@ -24,33 +27,34 @@ mod protocol;
 const TAPE_NAME: &str = "repl";
 const PTY_WAIT: Duration = Duration::from_secs(3600);
 
-/// CLI request for `vhs-rs repl`.
-#[derive(Debug)]
+/// `vhs-rs repl`'s command line.
+#[derive(Debug, clap::Args)]
 pub struct ReplRequest {
-    /// Use the structured SDK protocol instead of tape-language input.
+    /// Accept versioned JSON requests instead of tape-language lines
+    #[arg(long)]
     pub json_input: bool,
-    /// Abort the session on the first failed command, restoring batch-style
-    /// control flow and exit taxonomy.
+    /// Abort the session on the first failed command
+    #[arg(long)]
     pub strict: bool,
-    /// Suppress warnings and progress output.
+
+    /// Suppress warnings and progress output (protocol JSON still goes to stdout)
+    #[arg(long)]
     pub quiet: bool,
-    /// Whole-session wall-clock budget.
+
+    /// Whole-session wall-clock budget (e.g. 30s, 2m)
+    #[arg(long, value_parser = parse_timeout)]
     pub timeout: Option<Duration>,
-    /// Timeline path streamed as the session runs.
+
+    /// Stream the session to a .jsonl timeline as it runs
+    #[arg(long, value_name = "PATH")]
     pub record: Option<String>,
 }
 
 /// Runs the repl and returns the process exit code.
 pub fn repl(req: &ReplRequest) -> i32 {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    let rt = match evaluator::runtime() {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("vhs-rs: failed to start runtime: {e}");
-            return ExitKind::Runtime as i32;
-        }
+        Err(code) => return code,
     };
 
     if req.json_input {
@@ -71,11 +75,10 @@ struct ReplState<'a> {
     quiet: bool,
     record: Option<&'a str>,
     exit: ExitKind,
-    final_forensics_written: bool,
 }
 
 impl<'a> ReplState<'a> {
-    fn new(req: &'a ReplRequest) -> Self {
+    fn new(strict: bool, quiet: bool, record: Option<&'a str>) -> Self {
         Self {
             settings: Settings::default(),
             spawn_env: Vec::new(),
@@ -83,11 +86,25 @@ impl<'a> ReplState<'a> {
             engine: None,
             report: ReportBuilder::new(TAPE_NAME),
             next_index: 0,
-            strict: req.strict,
-            quiet: req.quiet,
-            record: req.record.as_deref(),
+            strict,
+            quiet,
+            record,
             exit: ExitKind::Success,
-            final_forensics_written: false,
+        }
+    }
+
+    /// Ends the session with a runtime failure.
+    fn stop(&mut self, reason: &str, message: impl Into<String>) {
+        self.exit = ExitKind::Runtime;
+        self.report.set_failure(None, reason, message);
+    }
+
+    /// After a failure, saves what the terminal showed.
+    fn write_forensics(&mut self) {
+        if self.exit != ExitKind::Success
+            && let Some(engine) = self.engine.as_mut()
+        {
+            engine.write_forensics();
         }
     }
 }
@@ -108,7 +125,7 @@ async fn repl_inner(req: &ReplRequest) -> i32 {
         return ExitKind::Runtime as i32;
     }
 
-    let mut state = ReplState::new(req);
+    let mut state = ReplState::new(req.strict, req.quiet, req.record.as_deref());
     let mut lines = stdin_lines();
     let deadline = req.timeout.map(|d| tokio::time::Instant::now() + d);
     let mut input_line = 0usize;
@@ -128,15 +145,13 @@ async fn repl_inner(req: &ReplRequest) -> i32 {
         match next {
             Next::Line(None) => break,
             Next::Line(Some(Err(msg))) => {
-                state.exit = ExitKind::Runtime;
-                state
-                    .report
-                    .set_failure(None, ExitKind::Runtime.reason(), msg);
+                state.stop(ExitKind::Runtime.reason(), msg);
                 break;
             }
             Next::Line(Some(Ok(line))) => {
                 input_line += 1;
                 if !handle_input_line(&mut state, &mut out, input_line, &line, deadline).await {
+                    state.write_forensics();
                     return ExitKind::Runtime as i32;
                 }
                 if state.exit != ExitKind::Success {
@@ -145,27 +160,18 @@ async fn repl_inner(req: &ReplRequest) -> i32 {
             }
             Next::Pty(Ok(_)) => {}
             Next::Pty(Err(e)) => {
-                state.exit = ExitKind::Runtime;
-                state.report.set_failure(
-                    None,
-                    ExitKind::Runtime.reason(),
-                    format!("PTY I/O error: {e}"),
-                );
+                state.stop(ExitKind::Runtime.reason(), format!("PTY I/O error: {e}"));
                 break;
             }
             Next::Timeout => {
-                state.exit = ExitKind::Runtime;
-                state.report.set_failure(
-                    None,
+                state.stop(
                     "run_timeout",
                     "--timeout exceeded; aborting the repl session",
                 );
                 break;
             }
             Next::Signal(sig) => {
-                state.exit = ExitKind::Runtime;
-                state.report.set_failure(
-                    None,
+                state.stop(
                     "interrupted",
                     format!("repl interrupted by {sig}; partial report follows"),
                 );
@@ -184,7 +190,7 @@ async fn wait_pty(engine: Option<&mut Engine>) -> std::io::Result<bool> {
     }
 }
 
-async fn wait_deadline(deadline: Option<tokio::time::Instant>) {
+pub(crate) async fn wait_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
@@ -223,7 +229,14 @@ async fn handle_input_line(
 ) -> bool {
     let (commands, errors) = crate::parse_tape(line);
     if !errors.is_empty() {
-        return write_json_line(out, &parse_error_response(input_line, &errors));
+        return write_json_line(
+            out,
+            &serde_json::json!({
+                "kind": "parse_error",
+                "input_line": input_line,
+                "errors": errors_json(&errors),
+            }),
+        );
     }
     if commands.is_empty() {
         return write_json_line(
@@ -235,30 +248,28 @@ async fn handle_input_line(
     let resolved = match resolve_commands(&commands) {
         Ok(resolved) => resolved,
         Err(msg) => {
-            state.exit = ExitKind::Runtime;
-            state
-                .report
-                .set_failure(None, ExitKind::Runtime.reason(), msg.clone());
-            return write_json_line(out, &runtime_error_response(input_line, msg));
+            state.stop(ExitKind::Runtime.reason(), msg.clone());
+            return write_json_line(
+                out,
+                &serde_json::json!({
+                    "kind": "runtime_error",
+                    "input_line": input_line,
+                    "failure": {"reason": "runtime_error", "message": msg},
+                }),
+            );
         }
     };
 
     for (offset, (cmd, res)) in commands.iter().zip(resolved.iter()).enumerate() {
-        let Some(flow) = handle_command(state, out, input_line, cmd, res, deadline).await else {
+        if !handle_command(state, out, input_line, cmd, res, deadline).await {
             return false;
-        };
-        if flow == CommandFlow::StopSession {
+        }
+        if state.exit != ExitKind::Success {
             return write_skipped_commands(state, out, input_line, &commands[offset + 1..]);
         }
     }
 
     true
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CommandFlow {
-    Continue,
-    StopSession,
 }
 
 fn write_skipped_commands(
@@ -291,6 +302,10 @@ fn write_skipped_commands(
     true
 }
 
+type CommandResult = Result<Option<serde_json::Value>, StepFailure>;
+
+/// Runs one command and writes its response; `false` when writing failed. A
+/// failure that ends the session is left in `state.exit`.
 async fn handle_command(
     state: &mut ReplState<'_>,
     out: &mut impl Write,
@@ -298,138 +313,78 @@ async fn handle_command(
     cmd: &Command,
     res: &Resolved,
     deadline: Option<tokio::time::Instant>,
-) -> Option<CommandFlow> {
+) -> bool {
     let index = state.next_index;
     state.next_index += 1;
-    let step_start = std::time::Instant::now();
-
-    if let Some(result) = handle_without_engine(state, cmd, res, index) {
-        let elapsed = step_start.elapsed();
-        return write_result(state, out, index, input_line, cmd, elapsed, result).await;
-    }
-
-    if let Err(fail) = ensure_engine(state, out).await {
-        return write_result(
-            state,
-            out,
-            index,
-            input_line,
-            cmd,
-            step_start.elapsed(),
-            Err(fail),
-        )
-        .await;
-    }
-
-    if let Some(result) = handle_after_engine(state, cmd, res, index) {
-        let elapsed = step_start.elapsed();
-        return write_result(state, out, index, input_line, cmd, elapsed, result).await;
-    }
-
-    if should_fail_when_child_exited(cmd)
-        && let Some(engine) = state.engine.as_mut()
-    {
-        match engine.drain() {
-            Ok(_) if engine.exited() => {
-                return write_result(
-                    state,
-                    out,
-                    index,
-                    input_line,
-                    cmd,
-                    step_start.elapsed(),
-                    Err(StepFailure::runtime_reason(
-                        "child_exited",
-                        "child exited before this command could run",
-                    )),
-                )
-                .await;
-            }
-            Err(e) => {
-                return write_result(
-                    state,
-                    out,
-                    index,
-                    input_line,
-                    cmd,
-                    step_start.elapsed(),
-                    Err(StepFailure::runtime(format!("PTY I/O error: {e}"))),
-                )
-                .await;
-            }
-            _ => {}
-        }
-    }
-
-    let result = run_command_with_deadline(
-        state.engine.as_mut().expect("spawned"),
-        index,
-        cmd,
-        res,
-        deadline,
-    )
-    .await;
-    let elapsed = step_start.elapsed();
-    write_result(state, out, index, input_line, cmd, elapsed, result).await
+    let start = std::time::Instant::now();
+    let result = execute(state, out, index, cmd, res, deadline).await;
+    write_result(state, out, index, input_line, cmd, start.elapsed(), result).await
 }
 
-fn handle_without_engine(
+async fn execute(
     state: &mut ReplState<'_>,
+    out: &mut impl Write,
+    index: usize,
     cmd: &Command,
     res: &Resolved,
-    index: usize,
-) -> Option<Result<Option<serde_json::Value>, StepFailure>> {
-    if state.engine.is_some() {
-        return None;
-    }
-
+    deadline: Option<tokio::time::Instant>,
+) -> CommandResult {
     match cmd.command_type {
-        TokenType::Set => {
+        TokenType::Set if state.engine.is_none() => {
             evaluator::apply_setting(&mut state.settings, cmd, state.quiet);
-            Some(Ok(None))
+            return Ok(None);
         }
-        TokenType::Env => {
-            state
-                .spawn_env
-                .push((cmd.options.clone(), cmd.args.clone()));
-            Some(Ok(None))
-        }
-        TokenType::Output => Some(add_output(state, res, index, false)),
-        TokenType::Require => Some(require_ok(state, cmd)),
-        _ => None,
-    }
-}
-
-fn handle_after_engine(
-    state: &mut ReplState<'_>,
-    cmd: &Command,
-    res: &Resolved,
-    index: usize,
-) -> Option<Result<Option<serde_json::Value>, StepFailure>> {
-    match cmd.command_type {
         TokenType::Set if !is_runtime_setting(&cmd.options) => {
-            Some(Err(StepFailure::runtime(format!(
+            return Err(StepFailure::runtime(format!(
                 "Set {} cannot be used in repl after the shell has spawned",
                 cmd.options
-            ))))
+            )));
         }
-        TokenType::Output => Some(add_output(state, res, index, true)),
-        TokenType::Require => Some(require_ok(state, cmd)),
-        _ => None,
+        TokenType::Env if state.engine.is_none() => {
+            let var = (cmd.options.clone(), cmd.args.clone());
+            state.spawn_env.push(var);
+            return Ok(None);
+        }
+        TokenType::Output => return add_output(state, res, index),
+        TokenType::Require => {
+            return check_require(&cmd.args, &state.spawn_env)
+                .map(|()| None)
+                .map_err(StepFailure::runtime);
+        }
+        _ => {}
     }
+
+    ensure_engine(state, out).await?;
+    let engine = state.engine.as_mut().expect("spawned");
+    if starts_commands(cmd) {
+        engine
+            .drain()
+            .map_err(|e| StepFailure::runtime(format!("PTY I/O error: {e}")))?;
+        if engine.exited() {
+            return Err(StepFailure::runtime_reason(
+                "child_exited",
+                "child exited before this command could run",
+            ));
+        }
+    }
+    with_deadline(deadline, engine.exec(index, cmd, res, true))
+        .await
+        .unwrap_or_else(|| {
+            Err(StepFailure::runtime_reason(
+                "run_timeout",
+                "--timeout exceeded; aborting the repl session",
+            ))
+        })
 }
 
-fn add_output(
-    state: &mut ReplState<'_>,
-    res: &Resolved,
-    index: usize,
-    spawned: bool,
-) -> Result<Option<serde_json::Value>, StepFailure> {
+fn add_output(state: &mut ReplState<'_>, res: &Resolved, index: usize) -> CommandResult {
     let Resolved::OutputTarget { ext, path } = res else {
-        return Err(internal_fail("Output resolution mismatch"));
+        return Err(StepFailure::runtime(
+            "internal error: Output resolution mismatch",
+        ));
     };
 
-    if spawned && matches!(ext.as_str(), ".txt" | ".ascii" | ".test") {
+    if state.engine.is_some() && matches!(ext.as_str(), ".txt" | ".ascii" | ".test") {
         return Err(StepFailure::runtime(
             "golden text Output targets must be declared before the repl shell spawns",
         ));
@@ -437,8 +392,7 @@ fn add_output(
 
     evaluator::require_ffmpeg(ext).map_err(StepFailure::runtime)?;
 
-    if spawned
-        && ext == ".jsonl"
+    if ext == ".jsonl"
         && let Some(engine) = state.engine.as_mut()
         && let Err(msg) = engine.add_timeline_output(TAPE_NAME, path)
     {
@@ -449,26 +403,6 @@ fn add_output(
     Ok(Some(
         serde_json::json!({"path": path, "command_index": index}),
     ))
-}
-
-fn require_ok(
-    state: &ReplState<'_>,
-    cmd: &Command,
-) -> Result<Option<serde_json::Value>, StepFailure> {
-    let env_path = state
-        .spawn_env
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "PATH")
-        .map(|(_, v)| v.as_str());
-    if evaluator::which(&cmd.args, env_path).is_some() {
-        Ok(None)
-    } else {
-        Err(StepFailure::runtime(format!(
-            "Require: {} not found in PATH",
-            cmd.args
-        )))
-    }
 }
 
 async fn ensure_engine(state: &mut ReplState<'_>, out: &mut impl Write) -> Result<(), StepFailure> {
@@ -486,28 +420,7 @@ async fn ensure_engine(state: &mut ReplState<'_>, out: &mut impl Write) -> Resul
     };
     let mut engine = Engine::spawn(spec, &mut state.report).map_err(StepFailure::runtime)?;
 
-    match engine.initial_prompt_wait().await {
-        Ok(WaitOutcome::ChildExited) => {
-            return Err(StepFailure::runtime_reason(
-                "child_exited",
-                format!(
-                    "shell {:?} exited before the repl started (bad Set Shell?)",
-                    engine.argv()
-                ),
-            ));
-        }
-        Ok(WaitOutcome::TimedOut) if !state.quiet => {
-            eprintln!(
-                "vhs-rs: warning: prompt did not match /{}/ within {:?}; continuing",
-                engine.settings().wait_pattern.as_str(),
-                engine.settings().wait_timeout,
-            );
-        }
-        Err(e) if !state.quiet => {
-            eprintln!("vhs-rs: warning: initial prompt wait failed: {e}; continuing");
-        }
-        _ => {}
-    }
+    engine.initial_prompt_wait().await?;
 
     let (cols, rows, shell) = engine.term_info();
     if !write_json_line(
@@ -520,27 +433,6 @@ async fn ensure_engine(state: &mut ReplState<'_>, out: &mut impl Write) -> Resul
     Ok(())
 }
 
-async fn run_command_with_deadline(
-    engine: &mut Engine,
-    index: usize,
-    cmd: &Command,
-    res: &Resolved,
-    deadline: Option<tokio::time::Instant>,
-) -> Result<Option<serde_json::Value>, StepFailure> {
-    let fut = engine.exec(index, cmd, res, true);
-    match deadline {
-        None => fut.await,
-        Some(deadline) => tokio::time::timeout_at(deadline, fut)
-            .await
-            .unwrap_or_else(|_| {
-                Err(StepFailure::runtime_reason(
-                    "run_timeout",
-                    "--timeout exceeded; aborting the repl session",
-                ))
-            }),
-    }
-}
-
 async fn write_result(
     state: &mut ReplState<'_>,
     out: &mut impl Write,
@@ -548,72 +440,34 @@ async fn write_result(
     input_line: usize,
     cmd: &Command,
     elapsed: Duration,
-    result: Result<Option<serde_json::Value>, StepFailure>,
-) -> Option<CommandFlow> {
-    let (status, detail, failure, stop_session, ok) = match result {
-        Ok(detail) => (CommandStatus::Ok, detail, None, false, true),
+    result: CommandResult,
+) -> bool {
+    let ok = result.is_ok();
+    let (status, detail, failure) = match result {
+        Ok(detail) => (CommandStatus::Ok, detail, None),
         Err(fail) => {
             let reason = fail.reason.unwrap_or_else(|| fail.exit.reason());
-            let failure = serde_json::json!({
-                "reason": reason,
-                "message": fail.message,
-            });
-            let stop_session = state.strict || reason == "run_timeout";
-            if stop_session {
+            let failure = serde_json::json!({"reason": reason, "message": fail.message});
+            if state.strict || reason == "run_timeout" {
                 state.exit = fail.exit;
-                state.report.set_failure(
-                    Some(index),
-                    reason,
-                    failure["message"].as_str().unwrap_or(""),
-                );
+                state.report.set_failure(Some(index), reason, fail.message);
             }
-            (
-                CommandStatus::Failed,
-                fail.detail,
-                Some(failure),
-                stop_session,
-                false,
-            )
+            (CommandStatus::Failed, fail.detail, Some(failure))
         }
     };
 
-    if let Some(engine) = state.engine.as_mut() {
-        engine.record_marker(index, cmd, ok, elapsed);
-    }
     state
         .report
         .record(index, cmd, status, elapsed, detail.clone());
-    if status == CommandStatus::Ok
-        && let Some(engine) = state.engine.as_mut()
-    {
-        engine.record_golden_frame().await;
-    }
-
-    if stop_session
-        && !state.final_forensics_written
-        && let Some(engine) = state.engine.as_mut()
-    {
-        engine.write_forensics();
-        state.final_forensics_written = true;
+    if let Some(engine) = state.engine.as_mut() {
+        engine.record_marker(index, cmd, ok, elapsed);
+        if ok {
+            engine.record_golden_frame().await;
+        }
     }
 
     let response = command_response(index, input_line, cmd, status, elapsed, detail, failure);
-    if write_json_line(out, &response) {
-        Some(if stop_session {
-            CommandFlow::StopSession
-        } else {
-            CommandFlow::Continue
-        })
-    } else {
-        None
-    }
-}
-
-fn should_fail_when_child_exited(cmd: &Command) -> bool {
-    !matches!(
-        cmd.command_type,
-        TokenType::Set | TokenType::Output | TokenType::Require | TokenType::Env
-    )
+    write_json_line(out, &response)
 }
 
 fn command_response(
@@ -630,7 +484,7 @@ fn command_response(
         "index": index,
         "input_line": input_line,
         "command": cmd.to_string(),
-        "status": status_name(status),
+        "status": status,
         "elapsed_ms": elapsed.as_millis() as u64,
     });
     if let Some(detail) = detail {
@@ -642,59 +496,16 @@ fn command_response(
     v
 }
 
-fn status_name(status: CommandStatus) -> &'static str {
-    match status {
-        CommandStatus::Ok => "ok",
-        CommandStatus::Failed => "failed",
-        CommandStatus::Skipped => "skipped",
-    }
+async fn finish(state: ReplState<'_>, out: &mut impl Write) -> i32 {
+    let (code, report) = finalize(state).await;
+    let _ = write_json_line(out, &report);
+    code
 }
 
-fn parse_error_response(input_line: usize, errors: &[ParseError]) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "parse_error",
-        "input_line": input_line,
-        "errors": parse_errors_json(errors),
-    })
-}
-
-fn runtime_error_response(input_line: usize, message: String) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "runtime_error",
-        "input_line": input_line,
-        "failure": {
-            "reason": "runtime_error",
-            "message": message,
-        }
-    })
-}
-
-fn parse_errors_json(errors: &[ParseError]) -> Vec<serde_json::Value> {
-    errors
-        .iter()
-        .map(|e| {
-            serde_json::json!({
-                "line": e.token.line,
-                "col": e.token.column,
-                "message": e.msg,
-            })
-        })
-        .collect()
-}
-
-fn internal_fail(message: &str) -> StepFailure {
-    StepFailure::runtime(format!("internal error: {message}"))
-}
-
-async fn finish(mut state: ReplState<'_>, out: &mut impl Write) -> i32 {
-    if state.exit != ExitKind::Success
-        && !state.final_forensics_written
-        && let Some(engine) = state.engine.as_mut()
-    {
-        engine.write_forensics();
-        state.final_forensics_written = true;
-    }
-
+/// Ends the session and writes its outputs; returns the exit code and the
+/// final `report` line.
+async fn finalize(mut state: ReplState<'_>) -> (i32, serde_json::Value) {
+    state.write_forensics();
     if let Some(engine) = state.engine.take() {
         engine
             .finish(&state.outputs, &mut state.report, &mut state.exit)
@@ -702,20 +513,9 @@ async fn finish(mut state: ReplState<'_>, out: &mut impl Write) -> i32 {
     }
 
     let report = state.report.finish(state.exit);
-    let mut value = serde_json::to_value(&report).unwrap_or_else(|e| {
-        serde_json::json!({
-            "version": 1,
-            "status": "runtime_error",
-            "exit_code": ExitKind::Runtime as i32,
-            "failure": {
-                "reason": "runtime_error",
-                "message": format!("report serialization failed: {e}"),
-            }
-        })
-    });
+    let mut value = serde_json::to_value(&report).expect("reports always serialize");
     value["kind"] = "report".into();
-    let _ = write_json_line(out, &value);
-    report.exit_code
+    (report.exit_code, value)
 }
 
 fn write_json_line(out: &mut impl Write, value: &serde_json::Value) -> bool {

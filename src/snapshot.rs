@@ -51,7 +51,7 @@ impl Default for Cell {
 }
 
 /// Cursor position and visibility.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cursor {
     pub col: usize,
     pub row: usize,
@@ -60,7 +60,7 @@ pub struct Cursor {
 
 /// An immutable snapshot of the visible screen: `rows × cols` cells in
 /// row-major order, plus the cursor.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GridSnapshot {
     pub cols: usize,
     pub rows: usize,
@@ -92,7 +92,7 @@ impl GridSnapshot {
     }
 }
 
-/// One recorded session event, timestamped relative to session start.
+/// What happened in a session event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEventKind {
     /// Decoded UTF-8 output from the child (already boundary-safe).

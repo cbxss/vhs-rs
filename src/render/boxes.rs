@@ -28,12 +28,11 @@ pub(crate) fn draw(
         '\u{256d}'..='\u{2570}' => arc(ch, (w, h), t, rect),
         '\u{2500}'..='\u{257f}' => {
             let at = (ch as usize - 0x2500) * 5;
-            let arms = ARMS.as_bytes()[at..at + 4].iter().map(|b| b - b'0');
-            let arms: Vec<u8> = arms.collect();
+            let arms: [u8; 4] = std::array::from_fn(|i| ARMS.as_bytes()[at + i] - b'0');
             if arms == [0; 4] {
                 return false;
             }
-            lines([arms[0], arms[1], arms[2], arms[3]], (w, h), t, rect);
+            lines(arms, (w, h), t, rect);
         }
         '\u{2580}'..='\u{259f}' => block(ch, (w, h), rect),
         _ => return false,

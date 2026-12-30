@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::encode::{FrameSink, gif, video::FixedRate};
 use crate::render::Renderer;
-use crate::snapshot::{Cursor, GridSnapshot, SessionEvent, SessionEventKind};
+use crate::snapshot::{GridSnapshot, SessionEvent, SessionEventKind};
 use crate::term::Term;
 use crate::theme::Theme;
 
@@ -112,18 +112,8 @@ fn replay<S: FrameSink>(
     // frame (valid while `last_time` is `Some`; blink frames synthesize from
     // it), `scratch` receives the next snapshot, and the two swap after each
     // push — so per-event snapshotting allocates nothing at steady state.
-    let empty_snap = || GridSnapshot {
-        cols: 0,
-        rows: 0,
-        cells: Vec::new(),
-        cursor: Cursor {
-            col: 0,
-            row: 0,
-            visible: false,
-        },
-    };
-    let mut last_snap = empty_snap();
-    let mut scratch = empty_snap();
+    let mut last_snap = GridSnapshot::default();
+    let mut scratch = GridSnapshot::default();
     let mut last_time: Option<Duration> = None;
 
     // Renders idle-gap blink toggles between the last frame and `until`.
@@ -147,6 +137,9 @@ fn replay<S: FrameSink>(
     };
 
     let mut end_time = Duration::ZERO;
+    // The grid changed since the last pushed frame. Output from inside a
+    // hidden span stays pending until the Show that ends it.
+    let mut stale = false;
     for ev in events {
         while theme_idx < spec.theme_timeline.len() && spec.theme_timeline[theme_idx].0 <= ev.time {
             renderer.set_theme(spec.theme_timeline[theme_idx].1.clone());
@@ -159,20 +152,19 @@ fn replay<S: FrameSink>(
                     synth(renderer, &mut enc, last_time, &last_snap, ev.time)?;
                 }
                 term.feed(s);
-                if visible {
-                    term.snapshot_into(&mut scratch);
-                    let cursor_on = !blink || blink_phase_on(ev.time, BLINK_HALF_PERIOD);
-                    let canvas = renderer.render_frame(&scratch, cursor_on);
-                    enc.push_frame(ev.time, &canvas.buf)?;
-                    std::mem::swap(&mut last_snap, &mut scratch);
-                    last_time = Some(ev.time);
-                }
+                stale = true;
             }
             SessionEventKind::Resize(c, r) => {
                 term.resize(*c, *r);
                 last_time = None; // stale grid; don't synthesize from it
+                stale |= !visible;
             }
-            SessionEventKind::Visibility(v) => visible = *v,
+            SessionEventKind::Visibility(v) => {
+                visible = *v;
+                if visible && stale && blink {
+                    synth(renderer, &mut enc, last_time, &last_snap, ev.time)?;
+                }
+            }
             SessionEventKind::Exit => {
                 // Blink through the trailing idle gap before the child exits.
                 if visible && blink {
@@ -181,11 +173,20 @@ fn replay<S: FrameSink>(
                 break;
             }
         }
+        if visible && stale {
+            term.snapshot_into(&mut scratch);
+            let cursor_on = !blink || blink_phase_on(ev.time, BLINK_HALF_PERIOD);
+            let canvas = renderer.render_frame(&scratch, cursor_on);
+            enc.push_frame(ev.time, &canvas.buf)?;
+            std::mem::swap(&mut last_snap, &mut scratch);
+            last_time = Some(ev.time);
+            stale = false;
+        }
     }
 
-    // The held final frame must end cursor-visible: re-push the last grid
-    // with the cursor on (coalesces if the pending frame already shows it).
-    if blink && last_time.is_some() {
+    // Push the last grid again at the end, so the trailing pause counts and
+    // the held final frame shows its cursor.
+    if last_time.is_some() {
         let canvas = renderer.render_frame(&last_snap, true);
         enc.push_frame(end_time, &canvas.buf)?;
     }
@@ -227,6 +228,7 @@ mod tests {
     use super::*;
     use crate::render::RenderOptions;
     use crate::theme;
+    use ::gif::Frame; // the decoder crate, not `crate::encode::gif`
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
@@ -274,97 +276,16 @@ mod tests {
         assert_eq!(frames, vec![(ms(1060), true), (ms(1590), false)]);
     }
 
-    /// Replaying the same event log twice must produce byte-identical GIFs,
-    /// and the file's structure (dimensions, frame count, delays) must match
-    /// what the blink/coalescing rules predict independently.
-    #[test]
-    fn encode_gif_replay_is_deterministic() {
-        let at = |ms: u64, kind: SessionEventKind| SessionEvent {
-            time: Duration::from_millis(ms),
-            kind,
-        };
-        // Blink half-period is 530ms: the 100→700ms gap synthesizes an
-        // off-frame at 530, the 700→1200 gap an on-frame at 1060; the final
-        // cursor-on re-push at 1200 is identical to the pending frame at
-        // 1060 and coalesces.
-        let events = vec![
-            at(0, SessionEventKind::Output("hello".into())),
-            at(100, SessionEventKind::Output("x".into())),
-            at(700, SessionEventKind::Output("y".into())),
-            at(1200, SessionEventKind::Exit),
-        ];
-
-        let render = RenderOptions {
-            width: 200,
-            height: 100,
-            padding: 10,
-            font_size: 16.0,
-            ..RenderOptions::default()
-        };
-        let spec = ReplaySpec {
-            max_fps: 50.0,
-            playback_speed: 1.0,
-            loop_offset: None,
-            cursor_blink: true,
-            initial_theme: theme::default_theme(),
-            theme_timeline: Vec::new(),
-        };
-        let mut renderer = Renderer::new(render, theme::default_theme());
-
-        let path = |run: usize| {
-            std::env::temp_dir().join(format!(
-                "vhs_rs-replay-gif-determinism-{}-{run}.gif",
-                std::process::id()
-            ))
-        };
-        for run in 0..2 {
-            encode_gif(&path(run), &spec, &mut renderer, &events, (16, 5)).unwrap();
-        }
-        let bytes0 = std::fs::read(path(0)).unwrap();
-        let bytes1 = std::fs::read(path(1)).unwrap();
-        assert_eq!(bytes0, bytes1, "two replays produced different files");
-
-        // Structure: frames at 0/100/530/700/1060 written (the 1200 re-push
-        // coalesces), delays = successor gaps in centiseconds + 1s hold.
-        // `::gif` is the external decoder crate (the local `gif` name is the
-        // encoder module imported above).
-        let mut options = ::gif::DecodeOptions::new();
-        options.set_color_output(::gif::ColorOutput::RGBA);
-        let mut decoder = options
-            .read_info(std::fs::File::open(path(0)).unwrap())
-            .unwrap();
-        assert_eq!((decoder.width(), decoder.height()), (200, 100));
-        let mut delays = Vec::new();
-        while let Some(frame) = decoder.read_next_frame().unwrap() {
-            delays.push(frame.delay);
-        }
-        assert_eq!(delays, vec![10, 43, 17, 36, 100]);
-
-        for run in 0..2 {
-            std::fs::remove_file(path(run)).ok();
-        }
+    fn at(v: u64, kind: SessionEventKind) -> SessionEvent {
+        SessionEvent { time: ms(v), kind }
     }
 
-    /// Regression: hidden (Hide→Show) wall time used to play back as a
-    /// freeze-frame — no frames are pushed while hidden, so the pre-Hide
-    /// frame's delay swallowed the whole hidden span. The fix is
-    /// `timeline::collapse_hidden` applied before every GIF encode; this
-    /// test pins both the broken raw behavior and the fixed pipeline.
-    #[test]
-    fn hidden_spans_are_cut_not_frozen() {
-        let at = |ms: u64, kind: SessionEventKind| SessionEvent {
-            time: Duration::from_millis(ms),
-            kind,
-        };
-        let events = vec![
-            at(0, SessionEventKind::Output("a".into())),
-            at(100, SessionEventKind::Visibility(false)),
-            at(3000, SessionEventKind::Output("hidden setup".into())),
-            at(9000, SessionEventKind::Visibility(true)),
-            at(9100, SessionEventKind::Output("b".into())),
-            at(9200, SessionEventKind::Exit),
-        ];
-
+    /// Replays `events` into a GIF; returns its bytes and frames.
+    fn encode(
+        name: &str,
+        cursor_blink: bool,
+        events: &[SessionEvent],
+    ) -> (Vec<u8>, Vec<Frame<'static>>) {
         let render = RenderOptions {
             width: 200,
             height: 100,
@@ -376,41 +297,102 @@ mod tests {
             max_fps: 50.0,
             playback_speed: 1.0,
             loop_offset: None,
-            cursor_blink: false, // no synthesized frames: delays are pure gaps
+            cursor_blink,
             initial_theme: theme::default_theme(),
             theme_timeline: Vec::new(),
         };
         let mut renderer = Renderer::new(render, theme::default_theme());
+        let path =
+            std::env::temp_dir().join(format!("vhs_rs-replay-{}-{name}.gif", std::process::id()));
+        // Encoding twice with one renderer also shows that it can be reused.
+        encode_gif(&path, &spec, &mut renderer, events, (16, 5)).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        encode_gif(&path, &spec, &mut renderer, events, (16, 5)).unwrap();
+        assert_eq!(bytes, std::fs::read(&path).unwrap(), "replays differ");
+        std::fs::remove_file(&path).ok();
 
-        let decode_delays = |path: &std::path::Path| {
-            let mut options = ::gif::DecodeOptions::new();
-            options.set_color_output(::gif::ColorOutput::RGBA);
-            let mut decoder = options
-                .read_info(std::fs::File::open(path).unwrap())
-                .unwrap();
-            let mut delays = Vec::new();
-            while let Some(frame) = decoder.read_next_frame().unwrap() {
-                delays.push(frame.delay);
-            }
-            delays
+        let mut decoder = ::gif::DecodeOptions::new().read_info(&bytes[..]).unwrap();
+        assert_eq!((decoder.width(), decoder.height()), (200, 100));
+        let mut frames = Vec::new();
+        while let Some(frame) = decoder.read_next_frame().unwrap() {
+            frames.push(frame.clone());
+        }
+        (bytes, frames)
+    }
+
+    fn delays(frames: &[Frame<'_>]) -> Vec<u16> {
+        frames.iter().map(|f| f.delay).collect()
+    }
+
+    /// Delays must match what the blink and coalescing rules predict.
+    #[test]
+    fn blink_frames_fill_idle_gaps() {
+        // Blink half-period is 530ms: the 100→700ms gap synthesizes an
+        // off-frame at 530, the 700→1200 gap an on-frame at 1060. The final
+        // cursor-on push at 1200 matches that frame and extends it.
+        let (_, frames) = encode(
+            "blink",
+            true,
+            &[
+                at(0, SessionEventKind::Output("hello".into())),
+                at(100, SessionEventKind::Output("x".into())),
+                at(700, SessionEventKind::Output("y".into())),
+                at(1200, SessionEventKind::Exit),
+            ],
+        );
+        assert_eq!(delays(&frames), vec![10, 43, 17, 36, 114]);
+    }
+
+    /// The hidden 8.9s must not play back as a freeze-frame, and what
+    /// happened during it must be on screen from `Show` on.
+    #[test]
+    fn show_draws_what_happened_while_hidden() {
+        let hidden = |setup: &str| {
+            let events = crate::timeline::collapse_hidden(&[
+                at(0, SessionEventKind::Output("a".into())),
+                at(100, SessionEventKind::Visibility(false)),
+                at(3000, SessionEventKind::Output(setup.into())),
+                at(9000, SessionEventKind::Visibility(true)),
+                at(9100, SessionEventKind::Exit),
+            ]);
+            encode("hidden", false, &events)
         };
-        let tmp = |name: &str| {
-            std::env::temp_dir().join(format!("vhs_rs-hide-{}-{name}.gif", std::process::id()))
-        };
+        let (_, frames) = hidden("setup");
+        assert_eq!(delays(&frames), vec![10, 110]);
+        // Setup that leaves the screen as it was adds no frame.
+        assert_eq!(delays(&hidden("x\u{8} \u{8}").1), vec![120]);
 
-        // Raw events: the frame at t=0 holds until t=9100 — a 9.1s freeze.
-        let raw = tmp("raw");
-        encode_gif(&raw, &spec, &mut renderer, &events, (16, 5)).unwrap();
-        assert_eq!(decode_delays(&raw), vec![910, 100]);
+        // Hidden from the start: the first frame is the screen at Show.
+        let shown = [at(0, SessionEventKind::Output("asetup".into()))];
+        let from_start = [
+            at(0, SessionEventKind::Visibility(false)),
+            at(0, SessionEventKind::Output("asetup".into())),
+            at(0, SessionEventKind::Visibility(true)),
+        ];
+        assert_eq!(
+            encode("shown", false, &shown).0,
+            encode("start", false, &from_start).0
+        );
+    }
 
-        // Collapsed (what every GIF encode now feeds): the hidden 8.9s is
-        // gone; "b" appears 200ms of visible time after "a".
-        let fixed = tmp("fixed");
-        let collapsed = crate::timeline::collapse_hidden(&events);
-        encode_gif(&fixed, &spec, &mut renderer, &collapsed, (16, 5)).unwrap();
-        assert_eq!(decode_delays(&fixed), vec![20, 100]);
-
-        std::fs::remove_file(&raw).ok();
-        std::fs::remove_file(&fixed).ok();
+    /// The pause after the last output counts whether or not the cursor
+    /// blinks through it.
+    #[test]
+    fn trailing_pause_is_kept() {
+        for (name, blink, output, end) in [
+            ("no-blink", false, "a", 5000),
+            ("hidden-cursor", true, "\u{1b}[?25la", 5000),
+            ("long", true, "a", 40_000),
+        ] {
+            let (_, frames) = encode(
+                name,
+                blink,
+                &[
+                    at(0, SessionEventKind::Output(output.into())),
+                    at(end, SessionEventKind::Exit),
+                ],
+            );
+            assert_eq!(delays(&frames), vec![(end / 10) as u16 + 100], "{name}");
+        }
     }
 }

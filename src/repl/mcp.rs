@@ -19,14 +19,6 @@ regexes matched against visible text, including the echoed command itself, so an
 (?m)^done$. To save a GIF of a session call terminal_record before terminal_close, or write a \
 tape and use tape_run.";
 
-static REQUEST: ReplRequest = ReplRequest {
-    json_input: true,
-    strict: false,
-    quiet: true,
-    timeout: None,
-    record: None,
-};
-
 type State = ReplState<'static>;
 
 /// A tool's outcome: content blocks, and whether the call failed.
@@ -54,21 +46,14 @@ impl Reply {
 /// Serves until stdin closes or a termination signal arrives; returns the
 /// process exit code.
 pub fn serve() -> i32 {
-    match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => {
-            let code = rt.block_on(serve_inner());
-            // The stdin reader may still be blocked in a read.
-            rt.shutdown_background();
-            code
-        }
-        Err(e) => {
-            eprintln!("vhs-rs: failed to start runtime: {e}");
-            ExitKind::Runtime as i32
-        }
-    }
+    let rt = match evaluator::runtime() {
+        Ok(rt) => rt,
+        Err(code) => return code,
+    };
+    let code = rt.block_on(serve_inner());
+    // A tape_run child may still be running on the blocking pool.
+    rt.shutdown_background();
+    code
 }
 
 async fn serve_inner() -> i32 {
@@ -114,7 +99,7 @@ async fn serve_inner() -> i32 {
     }
 
     if let Some(state) = terminal {
-        finish(state, &mut Vec::new()).await;
+        finalize(state).await;
     }
     ExitKind::Success as i32
 }
@@ -274,7 +259,7 @@ async fn call(terminal: &mut Option<State>, name: &str, mut args: Value) -> Opti
 
     Some(match name {
         "terminal_open" => match open(terminal, args).await {
-            Ok(state) => screen(state, "").await,
+            Ok(state) => screen(state, ""),
             Err(reply) => reply,
         },
         "terminal_close" => match terminal.take() {
@@ -306,7 +291,7 @@ async fn call(terminal: &mut Option<State>, name: &str, mut args: Value) -> Opti
                     Ok(_) => Reply::text("Recording; the file is written by terminal_close."),
                     Err(reply) => reply,
                 },
-                _ => screen(state, "").await,
+                _ => screen(state, ""),
             }
         }
     })
@@ -314,13 +299,13 @@ async fn call(terminal: &mut Option<State>, name: &str, mut args: Value) -> Opti
 
 async fn open(terminal: &mut Option<State>, args: Value) -> Result<&mut State, Reply> {
     if let Some(old) = terminal.take() {
-        finish(old, &mut Vec::new()).await;
+        finalize(old).await;
     }
     let mut settings = json!({"columns": 100, "rows": 30, "typing_speed_ms": 0});
     if let (Some(settings), Value::Object(args)) = (settings.as_object_mut(), args) {
         settings.extend(args);
     }
-    let mut state = State::new(&REQUEST);
+    let mut state = State::new(false, true, None);
     run(&mut state, "configure", json!({"settings": settings})).await?;
     // Spawns the shell and waits for its prompt.
     run(&mut state, "screen", json!({})).await?;
@@ -338,8 +323,7 @@ async fn run(state: &mut State, op: &str, mut args: Value) -> Result<Option<Valu
     for (cmd, res) in cmds.iter().zip(&resolved) {
         handle_command(state, &mut events, 1, cmd, res, None).await;
     }
-    let result =
-        command_result(Value::Null, &events).map_err(|e| Reply::error(format!("internal: {e}")))?;
+    let result = command_result(Value::Null, &events);
     if result["status"] == "ok" {
         return Ok(result.get("detail").cloned());
     }
@@ -363,21 +347,19 @@ async fn act(state: &mut State, ops: Vec<(&str, Value)>) -> Reply {
             return reply;
         }
     }
-    let exited = match state.engine.as_mut() {
-        Some(engine) => {
-            engine.settle_output().await;
-            engine.exited()
-        }
-        None => false,
-    };
-    screen(state, if exited { "The program exited.\n" } else { "" }).await
+    let engine = engine(state);
+    engine.settle_output().await;
+    let exited = engine.exited();
+    screen(state, if exited { "The program exited.\n" } else { "" })
 }
 
-async fn screen(state: &mut State, note: &str) -> Reply {
-    let Some(engine) = state.engine.as_mut() else {
-        return Reply::error("the terminal failed to start");
-    };
-    let detail = engine.screen();
+/// The live terminal: `open` only hands out states that have one.
+fn engine(state: &mut State) -> &mut Engine {
+    state.engine.as_mut().expect("spawned by open")
+}
+
+fn screen(state: &mut State, note: &str) -> Reply {
+    let detail = engine(state).screen();
     let text = detail["screen_text"].as_str().unwrap_or_default();
     Reply::text(format!(
         "{note}{}\n[cursor: column {}, row {}]",
@@ -393,23 +375,18 @@ async fn screenshot(state: &mut State, args: Value) -> Reply {
     {
         return reply;
     }
-    match state.engine.as_mut() {
-        None => Reply::error("the terminal failed to start"),
-        Some(engine) => Reply {
-            content: vec![json!({
-                "type": "image",
-                "mimeType": "image/png",
-                "data": base64(&engine.screenshot_png()),
-            })],
-            is_error: false,
-        },
+    Reply {
+        content: vec![json!({
+            "type": "image",
+            "mimeType": "image/png",
+            "data": base64(&engine(state).screenshot_png()),
+        })],
+        is_error: false,
     }
 }
 
 async fn close(state: State) -> Reply {
-    let mut bytes = Vec::new();
-    let code = finish(state, &mut bytes).await;
-    let report: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let (code, report) = finalize(state).await;
     if code != 0 {
         let message = report["failure"]["message"].as_str().unwrap_or("failed");
         return Reply::error(message);

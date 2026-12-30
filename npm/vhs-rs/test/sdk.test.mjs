@@ -221,8 +221,11 @@ test("concurrent sessions remain independent", async (t) => {
   ]);
   await Promise.all([a.press("Enter"), b.press("Enter")]);
   await Promise.all([a.waitFor(), b.waitFor()]);
-  assert.doesNotMatch((await a.screen()).screen_text, /SESSION_BETA/);
-  assert.doesNotMatch((await b.screen()).screen_text, /SESSION_ALPHA/);
+  const [alpha, beta] = await Promise.all([a.screen(), b.screen()]);
+  assert.match(alpha.screen_text, /^SESSION_ALPHA$/m);
+  assert.doesNotMatch(alpha.screen_text, /SESSION_BETA/);
+  assert.match(beta.screen_text, /^SESSION_BETA$/m);
+  assert.doesNotMatch(beta.screen_text, /SESSION_ALPHA/);
 });
 
 test("strict failure, unexpected shell exit, pre-abort and invalid startup", async (t) => {

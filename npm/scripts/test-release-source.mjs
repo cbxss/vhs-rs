@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { targets } from "./platforms.mjs";
 import { validateRecovery } from "./release-source.mjs";
 
 const sha = "c51dde9bff29d1ab749868a458b24997029d7756";
@@ -15,19 +16,13 @@ const run = {
   head_sha: sha,
 };
 const jobs = [
-  {
-    id: 1,
-    name: "verify / verify (ubuntu-latest, linux-x64, x86_64-unknown-linux-musl)",
+  ...Object.entries(targets).map(([platform, target], i) => ({
+    id: i + 1,
+    name: `verify / verify (some-runner, ${platform}, ${target})`,
     status: "completed",
     conclusion: "success",
-  },
-  {
-    id: 2,
-    name: "verify / verify (macos-14, darwin-arm64, aarch64-apple-darwin)",
-    status: "completed",
-    conclusion: "success",
-  },
-  { id: 3, name: "publish", status: "completed", conclusion: "failure" },
+  })),
+  { id: 9, name: "publish", status: "completed", conclusion: "failure" },
 ];
 const validate = (source = run, checks = jobs, tagSha = sha) =>
   validateRecovery(source, checks, run.workflow_id, tagSha, "cbxss/vhs-rs");
@@ -58,7 +53,7 @@ test("reject untrusted source identity, non-tag runs, and moved tags", () => {
   );
 });
 
-test("require both platforms to have passed verification", () => {
+test("require every platform to have passed verification", () => {
   assert.throws(
     () => validate(run, jobs.slice(1)),
     /verification did not pass/,
@@ -76,25 +71,14 @@ test("require both platforms to have passed verification", () => {
   );
 });
 
-test("every additional platform must also have passed", () => {
-  const arm = {
-    id: 5,
-    name: "verify / verify (ubuntu-24.04-arm, linux-arm64, aarch64-unknown-linux-musl)",
-    status: "completed",
-    conclusion: "success",
-  };
-  assert.deepEqual(validate(run, [...jobs, arm]), validate());
-  assert.throws(
-    () => validate(run, [...jobs, { ...arm, conclusion: "failure" }]),
-    /verification did not pass/,
-  );
-});
-
 test("use the latest verification attempt, retaining earlier successful jobs on publish-only retries", () => {
-  assert.deepEqual(validate(run, [...jobs, { ...jobs[2], id: 4 }]), validate());
+  assert.deepEqual(
+    validate(run, [...jobs, { ...jobs.at(-1), id: 10 }]),
+    validate(),
+  );
   assert.throws(
     () =>
-      validate(run, [...jobs, { ...jobs[0], id: 4, conclusion: "failure" }]),
+      validate(run, [...jobs, { ...jobs[0], id: 10, conclusion: "failure" }]),
     /verification did not pass/,
   );
   assert.deepEqual(

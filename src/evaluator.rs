@@ -2,7 +2,7 @@
 //! renders artifacts, and assembles the run report.
 //!
 //! This is the integration point of the whole crate: session (PTY + avt),
-//! renderer (fontdue rasterizer), and encoders (png/gif/txt/cast) meet here.
+//! renderer (fontdue rasterizer), and encoders (png/gif/video/txt/cast) meet here.
 //! Waits and asserts are event-driven — check the rendered buffer, then await
 //! the next PTY chunk with a deadline; no polling.
 
@@ -11,12 +11,13 @@ use crate::command::Command;
 use crate::encode::{cast, png, txt, video};
 use crate::error::ExitKind;
 use crate::keys;
-use crate::render::{BarStyle, MarginFill, RenderOptions, Renderer};
+use crate::parser::{is_runtime_setting, starts_commands};
+use crate::render::{MarginFill, RenderOptions, Renderer};
 use crate::replay::{self, ReplaySpec};
 use crate::report::{ArtifactKind, CommandStatus, ReportBuilder};
 use crate::resolve::{Resolved, Scope, resolve_commands};
+use crate::respond::MOUSE_MODES;
 use crate::session::Session;
-use crate::snapshot::{SessionEvent, SessionEventKind};
 use crate::term::Term;
 use crate::theme::{self, Rgb, Theme};
 use crate::timeline::{CommandMarker, TIMELINE_VERSION, TimelineHeader, TimelineWriter};
@@ -25,7 +26,6 @@ use crate::util::parse_duration;
 use regex::Regex;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -96,7 +96,7 @@ impl StepFailure {
 
 /// What ended a [`wait_for`]: the pattern matched, the deadline passed, or
 /// the child exited (and the pattern can never match).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum WaitOutcome {
     Matched,
     TimedOut,
@@ -122,15 +122,9 @@ pub fn run(
     timeout: Option<Duration>,
     record: Option<&str>,
 ) -> i32 {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    let rt = match runtime() {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("vhs-rs: failed to start runtime: {e}");
-            return ExitKind::Runtime as i32;
-        }
+        Err(code) => return code,
     };
 
     let mut report = ReportBuilder::new(tape_name);
@@ -177,6 +171,17 @@ pub fn run(
     exit as i32
 }
 
+/// The single-threaded runtime every command runs on; `Err` is the exit code.
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, i32> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            eprintln!("vhs-rs: failed to start runtime: {e}");
+            ExitKind::Runtime as i32
+        })
+}
+
 async fn run_inner(
     tape_name: &str,
     commands: &[Command],
@@ -220,19 +225,8 @@ async fn run_inner(
                 }
             }
             TokenType::Require => {
-                // Search the PATH the child will actually see: an earlier
-                // `Env PATH` overrides the inherited one.
-                let env_path = spawn_env
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k == "PATH")
-                    .map(|(_, v)| v.as_str());
-                if which(&cmd.args, env_path).is_none() {
-                    report.set_failure(
-                        None,
-                        ExitKind::Runtime.reason(),
-                        format!("Require: {} not found in PATH", cmd.args),
-                    );
+                if let Err(msg) = check_require(&cmd.args, &spawn_env) {
+                    report.set_failure(None, ExitKind::Runtime.reason(), msg);
                     return ExitKind::Runtime;
                 }
             }
@@ -257,41 +251,18 @@ async fn run_inner(
         }
     };
 
-    // Implicit initial wait for the prompt — removes the classic race where
-    // typing starts before the shell is up. A missing prompt is a warning
-    // (custom shells may prompt differently), but a child that already
-    // exited can never run anything: without this check a typo'd
-    // `Set Shell` would sail through to a false success, because writes
-    // into a dead PTY still land in the kernel buffer.
-    let initial_wait = with_deadline(deadline, engine.initial_prompt_wait()).await;
-    match initial_wait {
-        None => {
-            report.set_failure(
-                None,
+    let initial_wait = with_deadline(deadline, engine.initial_prompt_wait())
+        .await
+        .unwrap_or_else(|| {
+            Err(StepFailure::runtime_reason(
                 "run_timeout",
-                "--timeout exceeded while waiting for the initial prompt".to_string(),
-            );
-            return ExitKind::Runtime;
-        }
-        Some(Ok(WaitOutcome::ChildExited)) => {
-            report.set_failure(
-                None,
-                "child_exited",
-                format!(
-                    "shell {:?} exited before the tape started (bad Set Shell?)",
-                    engine.argv
-                ),
-            );
-            return ExitKind::Runtime;
-        }
-        Some(Ok(WaitOutcome::TimedOut)) | Some(Err(_)) if !quiet => {
-            eprintln!(
-                "vhs-rs: warning: prompt did not match /{}/ within {:?}; continuing",
-                engine.settings.wait_pattern.as_str(),
-                engine.settings.wait_timeout
-            );
-        }
-        _ => {}
+                "--timeout exceeded while waiting for the initial prompt",
+            ))
+        });
+    if let Err(fail) = initial_wait {
+        let reason = fail.reason.unwrap_or_else(|| fail.exit.reason());
+        report.set_failure(None, reason, fail.message);
+        return fail.exit;
     }
 
     // ---- Command loop.
@@ -335,12 +306,9 @@ async fn run_inner(
         }
 
         engine.record_golden_frame().await;
-        if starts_commands(cmd) {
-            commands_started = true;
-        }
+        commands_started |= starts_commands(cmd);
     }
 
-    // ---- Failure forensics: dump exactly what the terminal showed.
     if exit != ExitKind::Success {
         engine.write_forensics();
     }
@@ -397,13 +365,7 @@ impl Engine {
 
         // ---- Renderer + geometry (cols/rows derive from font metrics).
         let renderer = Renderer::new(settings.render.clone(), settings.theme.clone());
-        if let Some(name) = renderer.missing_font_family()
-            && !quiet
-        {
-            eprintln!(
-                "vhs-rs: warning: font {name:?} is not installed; using the built-in JetBrains Mono"
-            );
-        }
+        warn_missing_font(&renderer, quiet);
         for (ext, _) in outputs {
             require_ffmpeg(ext)?;
         }
@@ -461,8 +423,6 @@ impl Engine {
             rows,
             clipboard: String::new(),
             theme_timeline: Vec::new(),
-            // Golden writer for `Output .txt/.ascii/.test` (records after
-            // every command).
             golden: txt::GoldenWriter::new(),
             registry,
             recorder,
@@ -470,20 +430,40 @@ impl Engine {
         })
     }
 
-    /// The implicit wait for the shell prompt before the first keystroke.
-    pub(crate) async fn initial_prompt_wait(&mut self) -> std::io::Result<WaitOutcome> {
-        let pattern = self.settings.wait_pattern.clone();
-        wait_for(
-            &mut self.session,
-            Scope::Line,
-            &pattern,
-            self.settings.wait_timeout,
-            false,
-        )
-        .await
+    /// Waits for the shell prompt before the first keystroke — removes the
+    /// classic race where typing starts before the shell is up. A missing
+    /// prompt is a warning (custom shells may prompt differently), but a
+    /// child that already exited can never run anything: without this check a
+    /// typo'd `Set Shell` would sail through to a false success, because
+    /// writes into a dead PTY still land in the kernel buffer.
+    pub(crate) async fn initial_prompt_wait(&mut self) -> Result<(), StepFailure> {
+        let (pattern, timeout) = (&self.settings.wait_pattern, self.settings.wait_timeout);
+        let outcome = wait_for(&mut self.session, Scope::Line, pattern, timeout, false).await;
+        let warning = match outcome {
+            Ok(WaitOutcome::Matched) => return Ok(()),
+            Ok(WaitOutcome::ChildExited) => {
+                return Err(StepFailure::runtime_reason(
+                    "child_exited",
+                    format!(
+                        "shell {:?} exited before the session started (bad Set Shell?)",
+                        self.argv
+                    ),
+                ));
+            }
+            Ok(WaitOutcome::TimedOut) => {
+                format!("prompt did not match /{pattern}/ within {timeout:?}")
+            }
+            Err(e) => format!("initial prompt wait failed: {e}"),
+        };
+        if !self.quiet {
+            eprintln!("vhs-rs: warning: {warning}; continuing");
+        }
+        Ok(())
     }
 
-    /// Executes one command against the live session.
+    /// Executes one command from its typed resolution (`res` carries
+    /// everything that was parsed out of the command strings; `cmd` remains
+    /// for line numbers and verbatim data).
     pub(crate) async fn exec(
         &mut self,
         index: usize,
@@ -491,22 +471,285 @@ impl Engine {
         res: &Resolved,
         commands_started: bool,
     ) -> Result<Option<serde_json::Value>, StepFailure> {
-        execute(
-            cmd,
-            res,
-            &mut self.session,
-            &mut self.settings,
-            &mut self.renderer,
-            &mut self.clipboard,
-            &mut self.theme_timeline,
-            &mut self.registry,
-            index,
-            self.quiet,
-            commands_started,
-        )
-        .await
-    }
+        use TokenType::*;
 
+        let Self {
+            session,
+            settings,
+            renderer,
+            clipboard,
+            theme_timeline,
+            registry,
+            ..
+        } = self;
+        let quiet = self.quiet;
+
+        match (cmd.command_type, res) {
+            // Handled in the pre-pass.
+            (Output | Require | Env, _) => Ok(None),
+
+            (Type, Resolved::TypeText { speed, text }) => {
+                let speed = speed.unwrap_or(settings.typing_speed);
+                let mut buf = [0u8; 4];
+                for ch in text.chars() {
+                    session
+                        .write(ch.encode_utf8(&mut buf).as_bytes())
+                        .await
+                        .map_err(io_fail)?;
+                    settle(session, speed).await;
+                }
+                Ok(None)
+            }
+
+            (ScrollUp | ScrollDown, Resolved::Keypress { speed, count }) => {
+                let speed = speed.unwrap_or(settings.typing_speed);
+                let _ = session.drain();
+                if session
+                    .input_modes()
+                    .iter()
+                    .any(|m| MOUSE_MODES.contains(m))
+                {
+                    let cursor = session.term().cursor();
+                    let bytes =
+                        &keys::wheel_bytes(cmd.command_type == ScrollUp, cursor.col, cursor.row);
+                    for _ in 0..*count {
+                        session.write(bytes).await.map_err(io_fail)?;
+                        settle(session, speed).await;
+                    }
+                } else if !quiet {
+                    eprintln!(
+                        "vhs-rs: warning: {}: child has not enabled mouse reporting; ignored",
+                        cmd.command_type
+                    );
+                }
+                Ok(None)
+            }
+
+            (_, Resolved::Keypress { speed, count }) => {
+                let speed = speed.unwrap_or(settings.typing_speed);
+                let bytes = keys::keypress_bytes(cmd.command_type, session.application_cursor())
+                    .ok_or_else(|| {
+                        StepFailure::runtime(format!("no key mapping for {}", cmd.command_type))
+                    })?;
+                for _ in 0..*count {
+                    session.write(bytes).await.map_err(io_fail)?;
+                    settle(session, speed).await;
+                }
+                Ok(None)
+            }
+
+            (Ctrl | Alt | Shift, _) => {
+                let bytes = match cmd.command_type {
+                    Ctrl => keys::ctrl_bytes(&cmd.args),
+                    Alt => keys::alt_bytes(&cmd.args),
+                    _ => keys::shift_bytes(&cmd.args),
+                };
+                session.write(&bytes).await.map_err(io_fail)?;
+                settle(session, settings.typing_speed).await;
+                Ok(None)
+            }
+
+            (Sleep, Resolved::Sleep { duration }) => {
+                settle(session, *duration).await;
+                Ok(None)
+            }
+
+            (
+                Wait,
+                Resolved::WaitLike {
+                    scope,
+                    regex,
+                    timeout,
+                },
+            ) => {
+                let scope = *scope;
+                let require_fresh = regex.is_none();
+                let regex = regex.as_ref().unwrap_or(&settings.wait_pattern);
+                let timeout = timeout.unwrap_or(settings.wait_timeout);
+                let started = Instant::now();
+                match wait_for(session, scope, regex, timeout, require_fresh)
+                    .await
+                    .map_err(io_fail)?
+                {
+                    WaitOutcome::Matched => {
+                        Ok(Some(match_detail(scope, regex, Some(started.elapsed()))))
+                    }
+                    WaitOutcome::TimedOut => {
+                        let message = format!(
+                            "timeout waiting for /{}/ to match {}; last value was: {}",
+                            regex.as_str(),
+                            scope.name(),
+                            scope.text(session.term()).lines().last().unwrap_or("")
+                        );
+                        Err(match_failure(
+                            ExitKind::WaitTimeout,
+                            None,
+                            scope,
+                            regex,
+                            session.term(),
+                            message,
+                        ))
+                    }
+                    WaitOutcome::ChildExited => {
+                        let message = format!(
+                            "child exited while waiting for /{}/ to match {}",
+                            regex.as_str(),
+                            scope.name(),
+                        );
+                        Err(match_failure(
+                            ExitKind::Runtime,
+                            Some("child_exited"),
+                            scope,
+                            regex,
+                            session.term(),
+                            message,
+                        ))
+                    }
+                }
+            }
+
+            (
+                Assert,
+                Resolved::WaitLike {
+                    scope,
+                    regex,
+                    timeout,
+                },
+            ) => {
+                let scope = *scope;
+                let regex = regex.as_ref().unwrap_or(&settings.wait_pattern);
+                let outcome = match timeout {
+                    // No timeout: a single immediate check.
+                    None => {
+                        let _ = session.drain();
+                        if regex.is_match(&scope.text(session.term())) {
+                            WaitOutcome::Matched
+                        } else {
+                            WaitOutcome::TimedOut
+                        }
+                    }
+                    Some(timeout) => wait_for(session, scope, regex, *timeout, false)
+                        .await
+                        .map_err(io_fail)?,
+                };
+                if outcome == WaitOutcome::Matched {
+                    Ok(Some(match_detail(scope, regex, None)))
+                } else {
+                    // A dead child still fails the *assertion* (exit 1): the
+                    // pattern genuinely isn't on the final screen. The message
+                    // carries the child-exited hint.
+                    let message = format!(
+                        "Assert /{}/ did not match {}{}",
+                        regex.as_str(),
+                        scope.name(),
+                        if outcome == WaitOutcome::ChildExited {
+                            " (child exited before the deadline)"
+                        } else {
+                            ""
+                        }
+                    );
+                    Err(match_failure(
+                        ExitKind::AssertFailed,
+                        None,
+                        scope,
+                        regex,
+                        session.term(),
+                        message,
+                    ))
+                }
+            }
+
+            (Screenshot, Resolved::PathCommand { path }) => {
+                let _ = session.drain();
+                let snap = session.term().snapshot();
+                let canvas = renderer.render(&snap);
+                png::write_png(Path::new(path), canvas)
+                    .map_err(|e| StepFailure::runtime(format!("screenshot {path}: {e}")))?;
+                registry.record(path.clone(), ArtifactKind::Png, Some(index));
+                // Text sibling: the same screen as the agent's cheap input. Skip
+                // it if that path is a registered `Output` golden target — the
+                // end-of-run golden write must not be clobbered.
+                let txt_path = PathBuf::from(path).with_extension("txt");
+                let txt_str = txt_path.to_string_lossy();
+                if registry.is_golden_target(&txt_str) {
+                    if !quiet {
+                        eprintln!(
+                            "vhs-rs: warning: screenshot text sibling {txt_str} collides with an Output golden target; skipped"
+                        );
+                    }
+                } else {
+                    txt::write_capture(&txt_path, &session.term().text()).map_err(|e| {
+                        StepFailure::runtime(format!("screenshot text sibling: {e}"))
+                    })?;
+                    registry.record(txt_str, ArtifactKind::Text, Some(index));
+                }
+                Ok(Some(serde_json::json!({"path": path})))
+            }
+
+            (Capture, Resolved::PathCommand { path }) => {
+                let _ = session.drain();
+                txt::write_capture(Path::new(path), &session.term().text())
+                    .map_err(|e| StepFailure::runtime(format!("capture {path}: {e}")))?;
+                registry.record(path.clone(), ArtifactKind::Text, Some(index));
+                Ok(Some(serde_json::json!({"path": path})))
+            }
+
+            (Screen, _) => {
+                let _ = session.drain();
+                Ok(Some(screen_detail(session.term())))
+            }
+
+            (Hide, _) => {
+                session.note_visibility(false);
+                Ok(None)
+            }
+            (Show, _) => {
+                session.note_visibility(true);
+                Ok(None)
+            }
+
+            (Copy, Resolved::CopyText { text }) => {
+                clipboard.clone_from(text);
+                Ok(None)
+            }
+            (Paste, _) => {
+                session.write(clipboard.as_bytes()).await.map_err(io_fail)?;
+                settle(session, settings.typing_speed).await;
+                Ok(None)
+            }
+
+            (Set, _) => {
+                // The canvas is fixed once the terminal exists. VHS ignores these
+                // too, so its tapes rely on it.
+                if commands_started && !is_runtime_setting(&cmd.options) {
+                    if !quiet && cmd.options != "Shell" {
+                        eprintln!(
+                            "vhs-rs: warning: Set {} on line {} ignored: it comes after commands; \
+                         move it to the top of the tape",
+                            cmd.options, cmd.token.line
+                        );
+                    }
+                    return Ok(None);
+                }
+                // The pre-pass already applied the preamble settings; reapplying
+                // is idempotent.
+                apply_setting(settings, cmd, quiet);
+                if cmd.options == "Theme" {
+                    renderer.set_theme(settings.theme.clone());
+                    session.set_theme(settings.theme.clone());
+                    theme_timeline.push((session.elapsed(), settings.theme.clone()));
+                }
+                Ok(None)
+            }
+
+            (Source | Illegal, _) => Ok(None),
+            // Impossible unless `resolve_commands` and this match drift apart.
+            (other, _) => Err(StepFailure::runtime(format!(
+                "internal error: cannot execute {other} (line {})",
+                cmd.token.line
+            ))),
+        }
+    }
     /// Streams the just-finished command (events, theme changes, boundary
     /// marker) to the timeline recorders, when any are active.
     pub(crate) fn record_marker(
@@ -657,20 +900,14 @@ impl Engine {
                     self.session.events(),
                 )
                 .map(|_| ArtifactKind::Cast),
-                other => {
-                    // validate() should have caught this; belt and braces.
-                    report.set_failure(
-                        None,
-                        ExitKind::Runtime.reason(),
-                        format!("unsupported output {other}"),
-                    );
-                    *exit = ExitKind::Runtime;
-                    continue;
-                }
+                // validate() should have caught this; belt and braces.
+                other => Err(std::io::Error::other(format!("unsupported output {other}"))),
             };
 
             match result {
-                Ok(kind) => self.registry.record(path.clone(), kind, None),
+                Ok(kind) => {
+                    self.registry.record(path.clone(), kind, None);
+                }
                 Err(e) => {
                     report.set_failure(
                         None,
@@ -688,16 +925,8 @@ impl Engine {
         self.registry.drain_into(report);
     }
 
-    pub(crate) fn argv(&self) -> &[String] {
-        &self.argv
-    }
-
     pub(crate) fn term_info(&self) -> (usize, usize, String) {
         (self.cols, self.rows, self.settings.shell.clone())
-    }
-
-    pub(crate) fn settings(&self) -> &Settings {
-        &self.settings
     }
 
     pub(crate) fn exited(&self) -> bool {
@@ -824,12 +1053,10 @@ impl Recorder {
         marker: &CommandMarker,
     ) {
         self.each(|w| w.sync(session.events()));
-        while self.themes_written < theme_timeline.len() {
-            let (time, theme) = &theme_timeline[self.themes_written];
-            let (time, theme) = (*time, theme.clone());
-            self.each(|w| w.write_theme(time, &theme));
-            self.themes_written += 1;
+        for (time, theme) in &theme_timeline[self.themes_written..] {
+            self.each(|w| w.write_theme(*time, theme));
         }
+        self.themes_written = theme_timeline.len();
         let time = session.elapsed();
         self.each(|w| w.write_command(time, marker));
     }
@@ -875,317 +1102,6 @@ impl Recorder {
             }
         }
     }
-}
-
-/// Executes one command from its typed resolution (`res` carries everything
-/// that was parsed out of the command strings; `cmd` remains for line
-/// numbers and verbatim data). `Ok(detail)` on success, `Err(StepFailure)`
-/// aborts.
-#[allow(clippy::too_many_arguments)]
-async fn execute(
-    cmd: &Command,
-    res: &Resolved,
-    session: &mut Session,
-    settings: &mut Settings,
-    renderer: &mut Renderer,
-    clipboard: &mut String,
-    theme_timeline: &mut Vec<(Duration, Theme)>,
-    registry: &mut ArtifactRegistry,
-    index: usize,
-    quiet: bool,
-    commands_started: bool,
-) -> Result<Option<serde_json::Value>, StepFailure> {
-    use TokenType::*;
-
-    match cmd.command_type {
-        // Handled in the pre-pass.
-        Output | Require | Env => Ok(None),
-
-        Type => {
-            let Resolved::TypeText { speed, text } = res else {
-                return Err(resolved_mismatch(cmd));
-            };
-            let speed = speed.unwrap_or(settings.typing_speed);
-            let mut buf = [0u8; 4];
-            for ch in text.chars() {
-                session
-                    .write(ch.encode_utf8(&mut buf).as_bytes())
-                    .await
-                    .map_err(io_fail)?;
-                settle(session, speed).await;
-            }
-            Ok(None)
-        }
-
-        Enter | Space | Backspace | Delete | Insert | Escape | Tab | Down | Left | Right | Up
-        | PageUp | PageDown | Home | End => {
-            let Resolved::Keypress { speed, count } = res else {
-                return Err(resolved_mismatch(cmd));
-            };
-            let speed = speed.unwrap_or(settings.typing_speed);
-            let bytes = keys::keypress_bytes(cmd.command_type, session.application_cursor())
-                .ok_or_else(|| runtime_fail(format!("no key mapping for {}", cmd.command_type)))?
-                .to_vec();
-            for _ in 0..*count {
-                session.write(&bytes).await.map_err(io_fail)?;
-                settle(session, speed).await;
-            }
-            Ok(None)
-        }
-
-        ScrollUp | ScrollDown => {
-            let Resolved::Keypress { speed, count } = res else {
-                return Err(resolved_mismatch(cmd));
-            };
-            let speed = speed.unwrap_or(settings.typing_speed);
-            let _ = session.drain();
-            if mouse_reporting_enabled(session.events()) {
-                let cursor = session.term().cursor();
-                let bytes = keys::wheel_bytes(cmd.command_type == ScrollUp, cursor.col, cursor.row);
-                for _ in 0..*count {
-                    session.write(&bytes).await.map_err(io_fail)?;
-                    settle(session, speed).await;
-                }
-            } else if !quiet {
-                eprintln!(
-                    "vhs-rs: warning: {}: child has not enabled mouse reporting; ignored",
-                    cmd.command_type
-                );
-            }
-            Ok(None)
-        }
-
-        Ctrl | Alt | Shift => {
-            let bytes = match cmd.command_type {
-                Ctrl => keys::ctrl_bytes(&cmd.args),
-                Alt => keys::alt_bytes(&cmd.args),
-                _ => keys::shift_bytes(&cmd.args),
-            };
-            session.write(&bytes).await.map_err(io_fail)?;
-            settle(session, settings.typing_speed).await;
-            Ok(None)
-        }
-
-        Sleep => {
-            let Resolved::Sleep { duration } = res else {
-                return Err(resolved_mismatch(cmd));
-            };
-            settle(session, *duration).await;
-            Ok(None)
-        }
-
-        Wait => {
-            let Resolved::WaitLike {
-                scope,
-                regex,
-                timeout,
-            } = res
-            else {
-                return Err(resolved_mismatch(cmd));
-            };
-            let scope = *scope;
-            let require_fresh = regex.is_none();
-            let regex = regex.as_ref().unwrap_or(&settings.wait_pattern);
-            let timeout = timeout.unwrap_or(settings.wait_timeout);
-            let started = Instant::now();
-            match wait_for(session, scope, regex, timeout, require_fresh)
-                .await
-                .map_err(io_fail)?
-            {
-                WaitOutcome::Matched => {
-                    Ok(Some(match_detail(scope, regex, Some(started.elapsed()))))
-                }
-                WaitOutcome::TimedOut => {
-                    let message = format!(
-                        "timeout waiting for /{}/ to match {}; last value was: {}",
-                        regex.as_str(),
-                        scope.name(),
-                        scope.text(session.term()).lines().last().unwrap_or("")
-                    );
-                    Err(match_failure(
-                        ExitKind::WaitTimeout,
-                        None,
-                        scope,
-                        regex,
-                        session.term(),
-                        message,
-                    ))
-                }
-                WaitOutcome::ChildExited => {
-                    let message = format!(
-                        "child exited while waiting for /{}/ to match {}",
-                        regex.as_str(),
-                        scope.name(),
-                    );
-                    Err(match_failure(
-                        ExitKind::Runtime,
-                        Some("child_exited"),
-                        scope,
-                        regex,
-                        session.term(),
-                        message,
-                    ))
-                }
-            }
-        }
-
-        Assert => {
-            let Resolved::WaitLike {
-                scope,
-                regex,
-                timeout,
-            } = res
-            else {
-                return Err(resolved_mismatch(cmd));
-            };
-            let scope = *scope;
-            let regex = regex.as_ref().unwrap_or(&settings.wait_pattern);
-            let outcome = match timeout {
-                // No timeout: a single immediate check.
-                None => {
-                    let _ = session.drain();
-                    if regex.is_match(&scope.text(session.term())) {
-                        WaitOutcome::Matched
-                    } else {
-                        WaitOutcome::TimedOut
-                    }
-                }
-                Some(timeout) => wait_for(session, scope, regex, *timeout, false)
-                    .await
-                    .map_err(io_fail)?,
-            };
-            if outcome == WaitOutcome::Matched {
-                Ok(Some(match_detail(scope, regex, None)))
-            } else {
-                // A dead child still fails the *assertion* (exit 1): the
-                // pattern genuinely isn't on the final screen. The message
-                // carries the child-exited hint.
-                let message = format!(
-                    "Assert /{}/ did not match {}{}",
-                    regex.as_str(),
-                    scope.name(),
-                    if outcome == WaitOutcome::ChildExited {
-                        " (child exited before the deadline)"
-                    } else {
-                        ""
-                    }
-                );
-                Err(match_failure(
-                    ExitKind::AssertFailed,
-                    None,
-                    scope,
-                    regex,
-                    session.term(),
-                    message,
-                ))
-            }
-        }
-
-        Screenshot => {
-            let Resolved::PathCommand { path } = res else {
-                return Err(resolved_mismatch(cmd));
-            };
-            let _ = session.drain();
-            let snap = session.term().snapshot();
-            let canvas = renderer.render(&snap);
-            png::write_png(Path::new(path), canvas)
-                .map_err(|e| runtime_fail(format!("screenshot {path}: {e}")))?;
-            registry.record(path.clone(), ArtifactKind::Png, Some(index));
-            // Text sibling: the same screen as the agent's cheap input. Skip
-            // it if that path is a registered `Output` golden target — the
-            // end-of-run golden write must not be clobbered.
-            let txt_path = PathBuf::from(path).with_extension("txt");
-            let txt_str = txt_path.to_string_lossy();
-            if registry.is_golden_target(&txt_str) {
-                if !quiet {
-                    eprintln!(
-                        "vhs-rs: warning: screenshot text sibling {txt_str} collides with an Output golden target; skipped"
-                    );
-                }
-            } else {
-                txt::write_capture(&txt_path, &session.term().text())
-                    .map_err(|e| runtime_fail(format!("screenshot text sibling: {e}")))?;
-                registry.record(txt_str, ArtifactKind::Text, Some(index));
-            }
-            Ok(Some(serde_json::json!({"path": path})))
-        }
-
-        Capture => {
-            let Resolved::PathCommand { path } = res else {
-                return Err(resolved_mismatch(cmd));
-            };
-            let _ = session.drain();
-            txt::write_capture(Path::new(path), &session.term().text())
-                .map_err(|e| runtime_fail(format!("capture {path}: {e}")))?;
-            registry.record(path.clone(), ArtifactKind::Text, Some(index));
-            Ok(Some(serde_json::json!({"path": path})))
-        }
-
-        Screen => {
-            let _ = session.drain();
-            Ok(Some(screen_detail(session.term())))
-        }
-
-        Hide => {
-            session.note_visibility(false);
-            Ok(None)
-        }
-        Show => {
-            session.note_visibility(true);
-            Ok(None)
-        }
-
-        Copy => {
-            let Resolved::CopyText { text } = res else {
-                return Err(resolved_mismatch(cmd));
-            };
-            *clipboard = text.clone();
-            Ok(None)
-        }
-        Paste => {
-            session.write(clipboard.as_bytes()).await.map_err(io_fail)?;
-            settle(session, settings.typing_speed).await;
-            Ok(None)
-        }
-
-        Set => {
-            // The canvas is fixed once the terminal exists. VHS ignores these
-            // too, so its tapes rely on it.
-            if commands_started && !crate::parser::is_runtime_setting(&cmd.options) {
-                if !quiet && cmd.options != "Shell" {
-                    eprintln!(
-                        "vhs-rs: warning: Set {} on line {} ignored: it comes after commands; \
-                         move it to the top of the tape",
-                        cmd.options, cmd.token.line
-                    );
-                }
-                return Ok(None);
-            }
-            // The pre-pass already applied the preamble settings; reapplying
-            // is idempotent.
-            apply_setting(settings, cmd, quiet);
-            if cmd.options == "Theme" {
-                renderer.set_theme(settings.theme.clone());
-                session.set_theme(settings.theme.clone());
-                theme_timeline.push((session.elapsed(), settings.theme.clone()));
-            }
-            Ok(None)
-        }
-
-        Source | Illegal => Ok(None),
-        other => Err(runtime_fail(format!("unhandled command {other}"))),
-    }
-}
-
-fn starts_commands(cmd: &Command) -> bool {
-    !matches!(
-        cmd.command_type,
-        TokenType::Set
-            | TokenType::Env
-            | TokenType::Output
-            | TokenType::Require
-            | TokenType::Illegal
-    )
 }
 
 // ---- Wait/Assert machinery --------------------------------------------------
@@ -1267,7 +1183,7 @@ async fn wait_for(
 
 /// Runs `fut` under the optional whole-run deadline (`--timeout`); `None`
 /// means the deadline elapsed before `fut` completed.
-async fn with_deadline<T>(
+pub(crate) async fn with_deadline<T>(
     deadline: Option<tokio::time::Instant>,
     fut: impl Future<Output = T>,
 ) -> Option<T> {
@@ -1317,30 +1233,6 @@ async fn settle(session: &mut Session, d: Duration) {
     }
 }
 
-/// Whether the child has mouse reporting enabled: scans Output events for
-/// DEC private modes 1000/1002/1003 (`CSI ? … h|l`, `;`-separated parameter
-/// lists included); the last set/reset wins. Only called on scroll commands,
-/// so a linear scan is fine.
-fn mouse_reporting_enabled(events: &[SessionEvent]) -> bool {
-    static MODE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\x1b\[\?([0-9;]+)([hl])").expect("static regex"));
-    let re = &*MODE_RE;
-    let mut enabled = false;
-    for ev in events {
-        if let SessionEventKind::Output(s) = &ev.kind {
-            for cap in re.captures_iter(s) {
-                if cap[1]
-                    .split(';')
-                    .any(|p| matches!(p, "1000" | "1002" | "1003"))
-                {
-                    enabled = &cap[2] == "h";
-                }
-            }
-        }
-    }
-    enabled
-}
-
 // ---- Settings -------------------------------------------------------------------
 
 pub(crate) fn apply_setting(settings: &mut Settings, cmd: &Command, quiet: bool) {
@@ -1372,11 +1264,8 @@ pub(crate) fn apply_setting(settings: &mut Settings, cmd: &Command, quiet: bool)
                 ));
             }
         }
-        "WindowBar" => match v.parse::<BarStyle>() {
-            Ok(style) => settings.render.window_bar = Some(style),
-            Err(_) if v.is_empty() => settings.render.window_bar = None,
-            Err(e) => warn(e),
-        },
+        // Checked by the parser; empty means no bar.
+        "WindowBar" => settings.render.window_bar = v.parse().ok(),
         "WindowBarSize" => set_usize(
             &mut settings.render.window_bar_size,
             "WindowBarSize",
@@ -1421,22 +1310,11 @@ pub(crate) fn apply_setting(settings: &mut Settings, cmd: &Command, quiet: bool)
             Ok(re) => settings.wait_pattern = re,
             Err(_) => warn(format!("WaitPattern {v}: not a valid regex; ignored")),
         },
-        "Theme" => {
-            let parsed = if v.trim_start().starts_with('{') {
-                theme::from_json(v).ok()
-            } else {
-                theme::load_builtin(v)
-            };
-            match parsed {
-                Some(t) => settings.theme = t,
-                None => warn(format!("unknown theme {v:?}; keeping current")),
-            }
-        }
-        "CursorBlink" => match v {
-            "true" => settings.cursor_blink = true,
-            "false" => settings.cursor_blink = false,
-            other => warn(format!("CursorBlink {other}: expected true or false")),
+        "Theme" => match theme::parse(v) {
+            Some(t) => settings.theme = t,
+            None => warn(format!("unknown theme {v:?}; keeping current")),
         },
+        "CursorBlink" => settings.cursor_blink = v == "true",
         "LoopOffset" => match v.trim_end_matches('%').parse::<f64>() {
             Ok(p) if (0.0..=100.0).contains(&p) => settings.loop_offset = Some(p),
             _ => warn(format!(
@@ -1533,10 +1411,30 @@ pub(crate) fn require_ffmpeg(ext: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn warn_missing_font(renderer: &Renderer, quiet: bool) {
+    if let Some(name) = renderer.missing_font_family()
+        && !quiet
+    {
+        eprintln!(
+            "vhs-rs: warning: font {name:?} is not installed; using the built-in JetBrains Mono"
+        );
+    }
+}
+
+/// `Require`: searches the PATH the child will actually see, where an earlier
+/// `Env PATH` overrides the inherited one.
+pub(crate) fn check_require(bin: &str, spawn_env: &[(String, String)]) -> Result<(), String> {
+    let path = spawn_env.iter().rev().find(|(k, _)| k == "PATH");
+    match which(bin, path.map(|(_, v)| v.as_str())) {
+        Some(_) => Ok(()),
+        None => Err(format!("Require: {bin} not found in PATH")),
+    }
+}
+
 /// Finds `bin` on `env_path` (the child's `Env PATH` override) or the
 /// inherited PATH. Only executable regular files count — a data file that
 /// happens to share the binary's name must not satisfy `Require`.
-pub(crate) fn which(bin: &str, env_path: Option<&str>) -> Option<PathBuf> {
+fn which(bin: &str, env_path: Option<&str>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let path = env_path
         .map(std::ffi::OsString::from)
@@ -1551,32 +1449,12 @@ pub(crate) fn which(bin: &str, env_path: Option<&str>) -> Option<PathBuf> {
 }
 
 fn io_fail(e: std::io::Error) -> StepFailure {
-    runtime_fail(format!("PTY I/O error: {e}"))
-}
-
-fn runtime_fail(message: String) -> StepFailure {
-    StepFailure::runtime(message)
-}
-
-/// The resolution side table disagreed with the command list — impossible
-/// unless `resolve_commands` and `execute` drift apart.
-fn resolved_mismatch(cmd: &Command) -> StepFailure {
-    runtime_fail(format!(
-        "internal error: resolution mismatch for {} (line {})",
-        cmd.command_type, cmd.token.line
-    ))
+    StepFailure::runtime(format!("PTY I/O error: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn out(s: &str) -> SessionEvent {
-        SessionEvent {
-            time: Duration::ZERO,
-            kind: SessionEventKind::Output(s.into()),
-        }
-    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn prompt_wait_does_not_match_screen_from_before_input() {
@@ -1621,49 +1499,5 @@ mod tests {
         );
         assert!(session.term().text().contains("processed"));
         session.shutdown().await.unwrap();
-    }
-
-    #[test]
-    fn mouse_mode_scanner() {
-        // (events, expected)
-        let cases: &[(Vec<SessionEvent>, bool)] = &[
-            (vec![], false),
-            (vec![out("plain output, no modes")], false),
-            (vec![out("\x1b[?1000h")], true),
-            (vec![out("\x1b[?1002h")], true),
-            (vec![out("\x1b[?1003h")], true),
-            // The last occurrence wins, across events.
-            (vec![out("\x1b[?1000h"), out("\x1b[?1000l")], false),
-            (vec![out("\x1b[?1000l"), out("\x1b[?1002h")], true),
-            (vec![out("pre\x1b[?1000h mid \x1b[?1000l post")], false),
-            // Combined parameter lists (e.g. vim: mouse + SGR ext together).
-            (vec![out("\x1b[?1002;1006h")], true),
-            (vec![out("\x1b[?1006;1000l")], false),
-            // Look-alike private modes must not trigger.
-            (
-                vec![out("\x1b[?1004h\x1b[?1006h\x1b[?1049h\x1b[?25h")],
-                false,
-            ),
-            (vec![out("\x1b[?12h\x1b[?1h")], false),
-            // Non-Output events are ignored.
-            (
-                vec![
-                    out("\x1b[?1000h"),
-                    SessionEvent {
-                        time: Duration::ZERO,
-                        kind: SessionEventKind::Exit,
-                    },
-                ],
-                true,
-            ),
-        ];
-
-        for (events, expected) in cases {
-            assert_eq!(
-                mouse_reporting_enabled(events),
-                *expected,
-                "events: {events:?}"
-            );
-        }
     }
 }

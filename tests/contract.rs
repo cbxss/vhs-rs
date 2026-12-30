@@ -7,47 +7,19 @@
 //! way an agent would and asserts on the stable API: exit codes, the JSON
 //! run-report shape, `failure.reason`, and forensics files on disk.
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::path::Path;
+use std::process::{Output, Stdio};
 
 mod common;
-use common::TempTape;
-
-fn vhs_rs() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_vhs-rs"))
-}
-
-/// Fresh scratch directory (cwd for runs, so forensics land somewhere
-/// inspectable and isolated).
-fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vhs_rs-contract-{tag}-{}", std::process::id()));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).expect("clear stale scratch");
-    }
-    std::fs::create_dir_all(&dir).expect("create scratch");
-    dir
-}
+use common::{TempTape, run_with_stdin, scratch, vhs_rs, with_stdin};
 
 /// Runs `vhs-rs run --json -` with `tape` on stdin, cwd'd to `dir`.
 fn run_json_in(dir: &Path, tape: &str, extra_args: &[&str]) -> Output {
-    let mut cmd = vhs_rs();
-    cmd.arg("run").arg("--json");
-    cmd.args(extra_args);
-    cmd.arg("-").current_dir(dir);
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn vhs-rs");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(tape.as_bytes())
-        .expect("write tape");
-    child.wait_with_output().expect("wait")
+    with_stdin(
+        dir,
+        &[&["run", "--json"], extra_args, &["-"]].concat(),
+        tape,
+    )
 }
 
 /// Parses stdout as the run-report JSON, panicking with context on failure.
@@ -108,27 +80,6 @@ fn unreadable_tape_under_run_json_is_a_run_report() {
     assert_report_invariants(&r, &out);
     assert_eq!(r["status"], "runtime_error");
     assert_eq!(r["exit_code"], 4);
-}
-
-#[test]
-fn wait_timeout_is_exit_three() {
-    let dir = scratch("wait-timeout");
-    let out = run_json_in(&dir, "Wait@300ms /never-matches-xyz/\n", &[]);
-    let r = report(&out);
-    assert_report_invariants(&r, &out);
-    assert_eq!(r["status"], "wait_timeout");
-    assert_eq!(r["exit_code"], 3);
-    assert_eq!(r["failure"]["reason"], "wait_timeout");
-}
-
-#[test]
-fn success_is_exit_zero() {
-    let dir = scratch("success");
-    let out = run_json_in(&dir, "Type \"echo ok\"\nEnter\nWait\n", &[]);
-    let r = report(&out);
-    assert_report_invariants(&r, &out);
-    assert_eq!(r["status"], "success");
-    assert_eq!(r["exit_code"], 0);
 }
 
 #[test]
@@ -307,23 +258,13 @@ fn require_rejects_non_executable_files() {
         fake.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut cmd = vhs_rs();
-    cmd.args(["run", "--json", "-"])
-        .current_dir(&dir)
-        .env("PATH", path);
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"Require notexec\nType \"hi\"\n")
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = run_with_stdin(
+        vhs_rs()
+            .args(["run", "--json", "-"])
+            .current_dir(&dir)
+            .env("PATH", path),
+        "Require notexec\nType \"hi\"\n",
+    );
     let r = report(&out);
     assert_eq!(r["exit_code"], 4);
     assert!(
@@ -371,20 +312,7 @@ fn overflowing_durations_and_counts_are_parse_errors_not_panics() {
         "Set TypingSpeed banana\nType \"x\"\n".to_string(),
     ];
     for tape in &cases {
-        let mut child = vhs_rs()
-            .args(["check", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(tape.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = with_stdin(Path::new("."), &["check", "-"], tape);
         assert_eq!(
             out.status.code(),
             Some(2),
@@ -407,6 +335,7 @@ fn continuation_prompt_does_not_satisfy_wait() {
     assert_report_invariants(&r, &out);
     assert_eq!(r["status"], "wait_timeout", "report: {r}");
     assert_eq!(r["exit_code"], 3);
+    assert_eq!(r["failure"]["reason"], "wait_timeout");
 }
 
 // ---- Timeline recording -------------------------------------------------------
@@ -419,6 +348,7 @@ fn record_streams_a_replayable_timeline() {
     let r = report(&out);
     assert_report_invariants(&r, &out);
     assert_eq!(r["status"], "success", "report: {r}");
+    assert_eq!(r["exit_code"], 0);
 
     // Reported as an artifact.
     let kinds: Vec<&str> = r["artifacts"]
@@ -480,12 +410,20 @@ fn kill_nine_mid_run_leaves_a_parseable_timeline() {
     let _ = child.wait_with_output();
 
     let raw = std::fs::read_to_string(dir.join("killed.jsonl")).expect("timeline exists");
-    let lines: Vec<&str> = raw.lines().collect();
-    assert!(lines.len() >= 2, "header plus at least one event: {raw:?}");
-    let header: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(header["kind"], "header");
-    // Every fully written line parses; the echoed output made it to disk.
-    assert!(raw.contains("before-the-kill"));
+    // Every fully written line parses (the kill may cut the last one short),
+    // and the echoed output made it to disk.
+    let complete = raw.rfind('\n').expect("a complete line") + 1;
+    let events: Vec<serde_json::Value> = raw[..complete]
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("complete lines parse"))
+        .collect();
+    assert_eq!(events[0]["kind"], "header");
+    let output: String = events
+        .iter()
+        .filter(|e| e["kind"] == "output")
+        .filter_map(|e| e["data"].as_str())
+        .collect();
+    assert!(output.contains("before-the-kill"), "{raw}");
 }
 
 #[test]

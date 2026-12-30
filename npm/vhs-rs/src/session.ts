@@ -23,8 +23,7 @@ export class Session {
   private nextId = 1;
   private closing: Promise<RunReport> | undefined;
   private ended = false;
-  private readonly idleWaiters = new Set<() => void>();
-  private readonly closeTimeoutMs: number;
+  private onIdle: (() => void) | undefined;
   private readySeen = false;
   private readonly ready: Promise<void>;
   private resolveReady!: () => void;
@@ -37,7 +36,6 @@ export class Session {
     if (options.timeoutMs !== undefined)
       args.push("--timeout", milliseconds(options.timeoutMs));
     this.proc = new ManagedProcess(args, options);
-    this.closeTimeoutMs = options.shutdownTimeoutMs ?? 5000;
     this.ready = new Promise((resolve, reject) => {
       this.resolveReady = resolve;
       this.rejectReady = reject;
@@ -71,11 +69,7 @@ export class Session {
         try {
           this.receive(parse(line));
         } catch (e) {
-          this.proc.fail(
-            e instanceof VhsError
-              ? e
-              : new VhsError(String(e), "protocol_error"),
-          );
+          this.proc.fail(e as VhsError);
           return;
         }
         if (this.readySeen) clearTimeout(startup);
@@ -117,11 +111,7 @@ export class Session {
       await session.request({ op: "configure", settings });
       return session;
     } catch (error) {
-      session.proc.fail(
-        error instanceof VhsError
-          ? error
-          : new VhsError(String(error), "invalid_argument"),
-      );
+      session.proc.fail(error as VhsError);
       await session.proc.done;
       throw error;
     }
@@ -193,10 +183,7 @@ export class Session {
   }
 
   private notifyIdle(): void {
-    if (this.pending.size === 0) {
-      for (const resolve of this.idleWaiters) resolve();
-      this.idleWaiters.clear();
-    }
+    if (this.pending.size === 0) this.onIdle?.();
   }
 
   private request(
@@ -277,7 +264,7 @@ export class Session {
     this.closing = (async () => {
       // Close follows all accepted work, including recoverable failures.
       await new Promise<void>((resolve) => {
-        this.idleWaiters.add(resolve);
+        this.onIdle = resolve;
         this.notifyIdle();
       });
       const timer = setTimeout(
@@ -285,7 +272,7 @@ export class Session {
           this.proc.fail(
             new VhsError("Session finalization timed out", "shutdown_timeout"),
           ),
-        this.closeTimeoutMs,
+        this.proc.grace,
       );
       timer.unref();
       try {
@@ -301,11 +288,7 @@ export class Session {
           );
         return final;
       } catch (error) {
-        this.proc.fail(
-          error instanceof VhsError
-            ? error
-            : new VhsError(String(error), "protocol_error"),
-        );
+        this.proc.fail(error as VhsError);
         await this.proc.done;
         throw error;
       } finally {

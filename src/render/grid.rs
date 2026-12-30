@@ -27,9 +27,9 @@ fn cell_colors(cell: &Cell, theme: &Theme) -> (Rgb, Rgb) {
     (fg, bg)
 }
 
-/// Half-open pixel clip rect used by the renderer's damage repaint: writes
-/// outside it are dropped so a partially repainted region composes exactly
-/// with untouched neighboring pixels.
+/// Half-open pixel clip rect: writes outside it are dropped, so a region
+/// repainted by the renderer's damage path composes exactly with untouched
+/// neighboring pixels.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clip {
     pub x0: i32,
@@ -44,30 +44,16 @@ impl Clip {
     }
 }
 
-/// `Canvas::fill_rect` restricted to `clip` (no-op clip when `None`).
-fn fill_rect_clipped(
-    canvas: &mut Canvas,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    c: Rgb,
-    clip: Option<&Clip>,
-) {
-    let (x0, y0, x1, y1) = match clip {
-        None => (x0, y0, x1, y1),
-        Some(cl) => (x0.max(cl.x0), y0.max(cl.y0), x1.min(cl.x1), y1.min(cl.y1)),
-    };
+/// `Canvas::fill_rect` restricted to `clip`.
+fn fill_rect_clipped(canvas: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, c: Rgb, clip: &Clip) {
+    let (x0, y0) = (x0.max(clip.x0), y0.max(clip.y0));
+    let (x1, y1) = (x1.min(clip.x1), y1.min(clip.y1));
     if x0 < x1 && y0 < y1 {
         canvas.fill_rect(x0, y0, x1, y1, c);
     }
 }
 
-/// Blends one glyph's coverage bitmap in `color` over the canvas.
-///
-/// `clip_x` bounds the drawn columns; wide glyphs are clipped to their
-/// two-cell box, normal glyphs only to the canvas (so italic overhang
-/// survives). `clip` additionally restricts writes to a damage rect.
+/// Blends one glyph's coverage bitmap in `color` over the canvas, inside `clip`.
 #[allow(clippy::too_many_arguments)]
 fn draw_glyph(
     canvas: &mut Canvas,
@@ -78,8 +64,7 @@ fn draw_glyph(
     cell_x: i32,
     baseline_y: i32,
     color: Rgb,
-    clip_x: Option<(i32, i32)>,
-    clip: Option<&Clip>,
+    clip: &Clip,
 ) {
     let glyph = fonts.glyph(ch, bold, italic);
     let gw = glyph.metrics.width as i32;
@@ -92,14 +77,7 @@ fn draw_glyph(
         let y = gy + row;
         for col in 0..gw {
             let x = gx + col;
-            if let Some((lo, hi)) = clip_x
-                && (x < lo || x >= hi)
-            {
-                continue;
-            }
-            if let Some(cl) = clip
-                && !cl.contains(x, y)
-            {
+            if !clip.contains(x, y) {
                 continue;
             }
             let i = (row * gw + col) as usize;
@@ -116,7 +94,7 @@ fn draw_glyph(
 }
 
 /// Draws one grid row — the per-row body of [`draw_grid`], shared with the
-/// renderer's damage repaint. All writes are restricted to `clip` when given;
+/// renderer's damage repaint. All writes are restricted to `clip`;
 /// because cells paint in the same left-to-right order as a full redraw, the
 /// pixels inside the clip receive exactly the operations a full redraw would
 /// apply to them.
@@ -130,7 +108,7 @@ pub(crate) fn draw_row(
     origin: (f32, f32),
     cursor_visible: bool,
     row: usize,
-    clip: Option<&Clip>,
+    clip: &Clip,
 ) {
     let line_thickness = metrics.line_thickness as i32;
 
@@ -139,7 +117,7 @@ pub(crate) fn draw_row(
         if cell.width == 0 {
             continue; // wide-char continuation cell
         }
-        let span = cell.width.max(1) as i32;
+        let span = cell.width as i32;
 
         // Cell box in canvas pixels (cell_w/cell_h are whole pixels).
         let x0 = (origin.0 + col as f32 * metrics.cell_w) as i32;
@@ -176,11 +154,11 @@ pub(crate) fn draw_row(
         };
         let drawn = cell.width == 1 && boxes::draw(cell.ch, size, line_thickness, &mut fill);
         if !drawn && cell.ch != ' ' && cell.ch != '\0' {
-            let clip_x = if cell.width == 2 {
-                Some((x0, x1))
-            } else {
-                None
-            };
+            let mut glyph_clip = *clip;
+            if cell.width == 2 {
+                glyph_clip.x0 = glyph_clip.x0.max(x0);
+                glyph_clip.x1 = glyph_clip.x1.min(x1);
+            }
             draw_glyph(
                 canvas,
                 fonts,
@@ -190,8 +168,7 @@ pub(crate) fn draw_row(
                 x0,
                 y0 + metrics.baseline as i32,
                 ink,
-                clip_x,
-                clip,
+                &glyph_clip,
             );
         }
 
@@ -236,7 +213,7 @@ pub(crate) fn row_draw_extent(
         if cell.width == 0 {
             continue;
         }
-        let span = cell.width.max(1) as i32;
+        let span = cell.width as i32;
         let x0 = (origin.0 + col as f32 * metrics.cell_w) as i32;
         let x1 = x0 + span * metrics.cell_w as i32;
 
@@ -282,6 +259,12 @@ pub fn draw_grid(
     origin: (f32, f32),
     cursor_visible: bool,
 ) {
+    let clip = Clip {
+        x0: 0,
+        y0: 0,
+        x1: canvas.w as i32,
+        y1: canvas.h as i32,
+    };
     for row in 0..snap.rows {
         draw_row(
             canvas,
@@ -292,7 +275,7 @@ pub fn draw_grid(
             origin,
             cursor_visible,
             row,
-            None,
+            &clip,
         );
     }
 }

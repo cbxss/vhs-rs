@@ -41,11 +41,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn peek_char(&self) -> u8 {
-        if self.next_pos >= self.input.len() {
-            0
-        } else {
-            self.input[self.next_pos]
-        }
+        self.input.get(self.next_pos).copied().unwrap_or(0)
     }
 
     pub fn next_token(&mut self) -> Token {
@@ -107,18 +103,8 @@ impl<'a> Lexer<'a> {
                 self.read_char();
                 tok(TokenType::Json, literal)
             }
-            b'`' => {
-                let literal = self.read_string(b'`');
-                self.read_char();
-                tok(TokenType::String, literal)
-            }
-            b'\'' => {
-                let literal = self.read_string(b'\'');
-                self.read_char();
-                tok(TokenType::String, literal)
-            }
-            b'"' => {
-                let literal = self.read_string(b'"');
+            quote @ (b'`' | b'\'' | b'"') => {
+                let literal = self.read_string(quote);
                 self.read_char();
                 tok(TokenType::String, literal)
             }
@@ -166,8 +152,7 @@ impl<'a> Lexer<'a> {
         self.src[start..self.pos].to_string()
     }
 
-    /// Reads a regex pattern, handling escaped delimiters: an odd number of
-    /// consecutive backslashes escapes the delimiter, an even number does not.
+    /// Reads a regex pattern; a backslash escapes the byte after it.
     fn read_regex(&mut self, end_char: u8) -> String {
         let start = self.pos + 1;
         loop {
@@ -176,24 +161,12 @@ impl<'a> Lexer<'a> {
                 break;
             }
 
-            if self.ch == b'\\' {
-                let mut backslash_count = 0;
-                while self.ch == b'\\' && self.pos < self.input.len() {
-                    backslash_count += 1;
-                    self.read_char();
-                }
-                if self.ch == end_char {
-                    if backslash_count % 2 == 1 {
-                        continue;
-                    }
-                    // Even number of backslashes: delimiter is NOT escaped.
-                    break;
-                }
-                continue;
-            }
-
             if self.ch == end_char {
                 break;
+            }
+            // Skip an escaped byte, but not the end of the line or input.
+            if self.ch == b'\\' && !matches!(self.peek_char(), 0 | b'\n' | b'\r') {
+                self.read_char();
             }
         }
         self.src[start..self.pos].to_string()

@@ -2,8 +2,8 @@
 //!
 //! Executes VHS-compatible `.tape` scripts against a real PTY, models the
 //! screen with an offscreen terminal emulator, supports event-driven `Wait`
-//! and `Assert`, and renders PNG screenshots and GIFs natively. No browser,
-//! no ffmpeg.
+//! and `Assert`, and renders PNG screenshots and GIFs natively, with no
+//! browser. Only MP4 and WebM output needs ffmpeg.
 
 // Curated lint posture (CI runs clippy with -D warnings, so these are
 // enforced). Deliberately not pedantic-wholesale; `clippy::doc_markdown` is

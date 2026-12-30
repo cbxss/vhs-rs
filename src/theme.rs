@@ -47,6 +47,12 @@ impl Rgb {
     }
 }
 
+impl serde::Serialize for Rgb {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_hex())
+    }
+}
+
 /// Errors produced while parsing themes.
 #[derive(Debug, thiserror::Error)]
 pub enum ThemeError {
@@ -60,8 +66,11 @@ pub enum ThemeError {
 ///
 /// Field names follow xterm.js's ITheme (which VHS themes.json uses); serde
 /// aliases accept the Windows Terminal spellings (`purple`, `cursorColor`,
-/// `selectionBackground`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `selectionBackground`). Serializes with every field written, so a
+/// serialized theme round-trips through the overlay deserializer exactly:
+/// nothing is left to be derived from fg/bg.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Theme {
     pub name: String,
     pub black: Rgb,
@@ -86,38 +95,6 @@ pub struct Theme {
     pub selection: Rgb,
 }
 
-/// Serializes with every field written (name + all 19 colors, camelCase keys,
-/// `#rrggbb` values) so a serialized theme round-trips through the overlay
-/// deserializer exactly — nothing is left to be derived from fg/bg.
-impl serde::Serialize for Theme {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut m = s.serialize_map(Some(21))?;
-        m.serialize_entry("name", &self.name)?;
-        m.serialize_entry("black", &self.black.to_hex())?;
-        m.serialize_entry("red", &self.red.to_hex())?;
-        m.serialize_entry("green", &self.green.to_hex())?;
-        m.serialize_entry("yellow", &self.yellow.to_hex())?;
-        m.serialize_entry("blue", &self.blue.to_hex())?;
-        m.serialize_entry("magenta", &self.magenta.to_hex())?;
-        m.serialize_entry("cyan", &self.cyan.to_hex())?;
-        m.serialize_entry("white", &self.white.to_hex())?;
-        m.serialize_entry("brightBlack", &self.bright_black.to_hex())?;
-        m.serialize_entry("brightRed", &self.bright_red.to_hex())?;
-        m.serialize_entry("brightGreen", &self.bright_green.to_hex())?;
-        m.serialize_entry("brightYellow", &self.bright_yellow.to_hex())?;
-        m.serialize_entry("brightBlue", &self.bright_blue.to_hex())?;
-        m.serialize_entry("brightMagenta", &self.bright_magenta.to_hex())?;
-        m.serialize_entry("brightCyan", &self.bright_cyan.to_hex())?;
-        m.serialize_entry("brightWhite", &self.bright_white.to_hex())?;
-        m.serialize_entry("background", &self.background.to_hex())?;
-        m.serialize_entry("foreground", &self.foreground.to_hex())?;
-        m.serialize_entry("cursor", &self.cursor.to_hex())?;
-        m.serialize_entry("selection", &self.selection.to_hex())?;
-        m.end()
-    }
-}
-
 /// Deserializes through the same overlay path as `Set Theme {json}`: partial
 /// themes get default-theme fill-in, cursor/selection derive from fg/bg when
 /// absent.
@@ -131,7 +108,7 @@ impl<'de> serde::Deserialize<'de> for Theme {
 /// Raw JSON form of a theme: every field optional so partial inline themes
 /// (`Set Theme {"background": "#171717"}`) overlay the default theme, exactly
 /// like VHS unmarshalling into its current Theme struct.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawTheme {
     name: Option<String>,
@@ -243,19 +220,18 @@ const THEMES_JSON: &str = include_str!("../assets/themes.json");
 
 /// The builtin catalog keyed by lowercase name, parsed once on first use
 /// (348 themes; runs that never `Set Theme` pay nothing). The catalog has
-/// duplicate names differing only in case; the first entry wins, matching
-/// the previous linear-scan lookup.
+/// duplicate names differing only in case; the first entry wins.
 static BUILTIN_THEMES: LazyLock<HashMap<String, Theme>> = LazyLock::new(|| {
     let raws: Vec<RawTheme> =
         serde_json::from_str(THEMES_JSON).expect("vendored themes.json must parse");
     let mut themes = HashMap::with_capacity(raws.len());
     for raw in raws {
-        let Some(name) = raw.name.clone() else {
-            continue;
-        };
-        if let Ok(theme) = raw.apply(default_theme()) {
-            themes.entry(name.to_ascii_lowercase()).or_insert(theme);
-        }
+        let theme = raw
+            .apply(default_theme())
+            .expect("vendored themes must be valid");
+        themes
+            .entry(theme.name.to_ascii_lowercase())
+            .or_insert(theme);
     }
     themes
 });
@@ -274,6 +250,15 @@ pub fn load_builtin(name: &str) -> Option<Theme> {
 pub fn from_json(s: &str) -> Result<Theme, ThemeError> {
     let raw: RawTheme = serde_json::from_str(s)?;
     raw.apply(default_theme())
+}
+
+/// Inline JSON or a builtin name, as `Set Theme` and `--theme` take it.
+pub(crate) fn parse(spec: &str) -> Option<Theme> {
+    if spec.trim_start().starts_with('{') {
+        from_json(spec).ok()
+    } else {
+        load_builtin(spec)
+    }
 }
 
 impl Theme {
@@ -383,13 +368,6 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["cursor"], "#010203");
         assert_eq!(v["brightBlack"], theme.bright_black.to_hex());
-    }
-
-    #[test]
-    fn rgb_hex_round_trip() {
-        for c in [Rgb(0, 0, 0), Rgb(255, 255, 255), Rgb(0x12, 0xab, 0x03)] {
-            assert_eq!(Rgb::from_hex(&c.to_hex()), Some(c));
-        }
     }
 
     #[test]

@@ -3,11 +3,10 @@ import { readFile, readdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { join, resolve, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import { packages as order } from "./platforms.mjs";
 const exec = promisify(execFile);
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const root = resolve(import.meta.dirname, "../..");
 const version = JSON.parse(
   await readFile(join(root, "npm/vhs-rs/package.json")),
 ).version;
@@ -84,8 +83,6 @@ for (const name of order) {
     const result = await exec("npm", [
       "publish",
       path,
-      "--access",
-      "public",
       "--tag",
       expectedTag,
       "--ignore-scripts",

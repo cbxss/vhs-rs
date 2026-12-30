@@ -69,12 +69,11 @@ export interface ProcessOptions {
   /** Grace period before force killing a process that fails to shut down. Default 5000. */
   shutdownTimeoutMs?: number;
 }
-export interface RunOptions extends ProcessOptions {
-  tape: string;
-  record?: string;
-}
 export interface RunFileOptions extends ProcessOptions {
   record?: string;
+}
+export interface RunOptions extends RunFileOptions {
+  tape: string;
 }
 export interface SessionOptions extends ProcessOptions {
   record?: string;

@@ -63,8 +63,9 @@ report can have status `success` despite failed individual command records.
 
 Options include `cwd`, an `env` overlay, `signal`, and `timeoutMs` in milliseconds.
 The initial session configuration also accepts `shell`, `typingSpeedMs`,
-`waitTimeoutMs`, `width`, `height`, `fontSize`, and a built-in `theme` name.
-Width/height are canvas pixels (200–4096); font size is 8–128. Declare final
+`waitTimeoutMs`, `width`, `height`, `columns`, `rows`, `fontSize`, `fontFamily`,
+and a built-in `theme` name. Width/height are canvas pixels (200–4096);
+`columns`/`rows` set the exact terminal size instead. Font size is 8–128. Declare final
 outputs with `output(path)`; declare text/golden outputs before the first action.
 Full tape settings remain available through `run` and `runFile`.
 

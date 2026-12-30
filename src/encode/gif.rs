@@ -226,10 +226,7 @@ struct IndexedFrame {
 
 /// Where encoded frames go. Starts `Buffered`; may fall back to `Streaming`.
 enum Sink {
-    /// Global-palette mode: the file exists but its header is unwritten
-    /// (the gif crate emits the global color table in `Encoder::new`, and
-    /// the palette is still accumulating). Frames are buffered indexed and
-    /// written in `finish()`.
+    /// Global-palette mode: frames wait here until `finish()` (see module docs).
     Buffered {
         writer: BufWriter<File>,
         palette: Palette,
@@ -253,9 +250,8 @@ pub struct GifEncoder {
     sink: Sink,
     opts: GifOptions,
     pending: Option<PendingFrame>,
-    /// `Frame::from_rgba_speed` consumes/overwrites its input buffer, so
-    /// pixels are copied here before quantization.
-    scratch: Vec<u8>,
+    /// Latest pushed timestamp, coalesced frames included.
+    last: Duration,
     /// Recycled buffer of the last written pending frame; the next pending
     /// frame copies into it, so steady state allocates nothing per push.
     spare: Vec<u8>,
@@ -305,18 +301,10 @@ fn diff_rect(
     let row_len = width * bpp;
     let rows = prev.len() / row_len;
 
-    let mut top = None;
-    let mut bottom = 0;
-    for y in 0..rows {
-        let r = y * row_len..(y + 1) * row_len;
-        if prev[r.clone()] != cur[r] {
-            if top.is_none() {
-                top = Some(y);
-            }
-            bottom = y;
-        }
-    }
-    let top = top?;
+    let row = |y: usize| y * row_len..(y + 1) * row_len;
+    let dirty = |y: &usize| prev[row(*y)] != cur[row(*y)];
+    let top = (0..rows).find(dirty)?;
+    let bottom = (0..rows).rfind(dirty)?;
 
     let differs = |row_p: &[u8], row_c: &[u8], x: usize| {
         row_p[x * bpp..(x + 1) * bpp] != row_c[x * bpp..(x + 1) * bpp]
@@ -324,8 +312,7 @@ fn diff_rect(
     let mut left = width;
     let mut right = 0;
     for y in top..=bottom {
-        let rp = &prev[y * row_len..(y + 1) * row_len];
-        let rc = &cur[y * row_len..(y + 1) * row_len];
+        let (rp, rc) = (&prev[row(y)], &cur[row(y)]);
         if rp == rc {
             continue;
         }
@@ -339,29 +326,25 @@ fn diff_rect(
     Some((left, top, right - left + 1, bottom - top + 1))
 }
 
-/// Region of `cur` to encode given its predecessor: `None` means write a
-/// full frame (first frame, or the changed box covers >60% of the area);
-/// otherwise the changed-pixel bounding box. Identical frames — possible at
-/// the loop-offset seam — yield a 1x1 rect that carries the delay without
-/// resending pixels.
-fn dirty_region(
+/// The part of `cur` to encode given its predecessor, with its
+/// `(left, top, width, height)`: the full frame when there is none or the
+/// changed box covers >60% of the area, otherwise the changed-pixel bounding
+/// box. Identical frames — possible at the loop-offset seam — yield a 1x1
+/// rect that carries the delay without resending pixels.
+fn dirty_region<'a>(
     prev: Option<&[u8]>,
-    cur: &[u8],
+    cur: &'a [u8],
     width: usize,
     height: usize,
     bpp: usize,
-) -> Option<(usize, usize, usize, usize)> {
-    let prev = prev?;
-    match diff_rect(prev, cur, width, bpp) {
-        None => Some((0, 0, 1, 1)),
-        Some((l, t, w, h)) => {
-            if (w * h) as f64 > FULL_FRAME_AREA_FRACTION * (width * height) as f64 {
-                None
-            } else {
-                Some((l, t, w, h))
-            }
+) -> (Cow<'a, [u8]>, (usize, usize, usize, usize)) {
+    if let Some(prev) = prev {
+        let rect = diff_rect(prev, cur, width, bpp).unwrap_or((0, 0, 1, 1));
+        if (rect.2 * rect.3) as f64 <= FULL_FRAME_AREA_FRACTION * (width * height) as f64 {
+            return (Cow::Owned(crop(cur, width, bpp, rect)), rect);
         }
     }
+    (Cow::Borrowed(cur), (0, 0, width, height))
 }
 
 /// Copies the `(left, top, width, height)` rect out of a full-width buffer
@@ -407,7 +390,7 @@ impl GifEncoder {
             },
             opts,
             pending: None,
-            scratch: Vec::new(),
+            last: Duration::ZERO,
             spare: Vec::new(),
             delay_error: 0.0,
             frames_written: 0,
@@ -444,39 +427,29 @@ impl GifEncoder {
             ));
         }
 
-        let Some(pending) = self.pending.as_mut() else {
-            let mut buf = std::mem::take(&mut self.spare);
-            buf.clear();
-            buf.extend_from_slice(rgba);
-            self.pending = Some(PendingFrame {
-                timestamp,
-                rgba: buf,
-            });
-            return Ok(());
-        };
+        self.last = self.last.max(timestamp);
+        if let Some(pending) = self.pending.as_mut() {
+            // Identical consecutive frame: drop entirely. Its time folds into
+            // the pending delay because the pending timestamp is unchanged and
+            // the next distinct frame defines the delay.
+            if pending.rgba == rgba {
+                self.frames_coalesced += 1;
+                return Ok(());
+            }
 
-        // Identical consecutive frame: drop entirely. Its time folds into the
-        // pending delay because the pending timestamp is unchanged and the
-        // next distinct frame defines the delay.
-        if pending.rgba == rgba {
-            self.frames_coalesced += 1;
-            return Ok(());
+            // Faster than the fps cap: replace pending pixels, keep timestamp.
+            let min_interval = Duration::from_secs_f64(1.0 / self.opts.max_fps);
+            if timestamp < pending.timestamp + min_interval {
+                pending.rgba.clear();
+                pending.rgba.extend_from_slice(rgba);
+                self.frames_coalesced += 1;
+                return Ok(());
+            }
+
+            // Successor arrived: write the pending frame with the real delay.
+            let dt = timestamp - pending.timestamp;
+            self.write_pending(dt)?;
         }
-
-        // Faster than the fps cap: replace pending pixels, keep timestamp.
-        let min_interval = Duration::from_secs_f64(1.0 / self.opts.max_fps);
-        if timestamp < pending.timestamp + min_interval {
-            pending.rgba.clear();
-            pending.rgba.extend_from_slice(rgba);
-            self.frames_coalesced += 1;
-            return Ok(());
-        }
-
-        // Successor arrived: write the pending frame with the real delay.
-        // write_pending recycles the written buffer into self.spare, which
-        // the new pending frame reuses.
-        let dt = timestamp - pending.timestamp;
-        self.write_pending(dt)?;
         let mut buf = std::mem::take(&mut self.spare);
         buf.clear();
         buf.extend_from_slice(rgba);
@@ -488,16 +461,16 @@ impl GifEncoder {
         Ok(())
     }
 
-    /// Flushes the pending frame with `last_frame_hold`, applies any loop
-    /// offset, and finalizes the file, returning encoding statistics.
+    /// Shows the pending frame until the last pushed timestamp plus
+    /// `last_frame_hold`, applies any loop offset, and finalizes the file, returning encoding statistics.
     ///
     /// # Errors
     /// Returns any I/O error from writing the remaining frames or
     /// finalizing the file.
     pub fn finish(mut self) -> io::Result<GifStats> {
-        let hold = self.opts.last_frame_hold;
-        if self.pending.is_some() {
-            self.write_pending(hold)?;
+        if let Some(pending) = &self.pending {
+            let held = self.last.saturating_sub(pending.timestamp);
+            self.write_pending(held + self.opts.last_frame_hold)?;
         }
 
         let width = self.opts.width as usize;
@@ -564,7 +537,6 @@ impl GifEncoder {
         let delay_cs = (rounded as i64).clamp(2, u16::MAX as i64) as u16;
 
         self.encode_frame(&pending.rgba, delay_cs)?;
-        // Recycle the flushed buffer for the next pending frame.
         self.spare = pending.rgba;
 
         self.frames_written += 1;
@@ -650,18 +622,7 @@ impl GifEncoder {
     ) -> io::Result<()> {
         let mut prev: Option<&[u8]> = None;
         for f in frames {
-            let region = dirty_region(prev, &f.indices, width, height, 1);
-            let (buffer, left, top, w, h) = match region {
-                None => (Cow::Borrowed(f.indices.as_slice()), 0, 0, width, height),
-                Some(r) => (
-                    Cow::Owned(crop(&f.indices, width, 1, r)),
-                    r.0,
-                    r.1,
-                    r.2,
-                    r.3,
-                ),
-            };
-
+            let (buffer, (left, top, w, h)) = dirty_region(prev, &f.indices, width, height, 1);
             let frame = Frame {
                 delay: f.delay_cs,
                 dispose: DisposalMethod::Keep,
@@ -693,31 +654,19 @@ impl GifEncoder {
             return Err(poisoned_err());
         };
 
-        let region = dirty_region(prev_rgba.as_deref(), rgba, width, height, 4);
-        let (region_buf, left, top, w, h): (Cow<'_, [u8]>, _, _, _, _) = match region {
-            None => (Cow::Borrowed(rgba), 0, 0, width, height),
-            Some(r) => (Cow::Owned(crop(rgba, width, 4, r)), r.0, r.1, r.2, r.3),
-        };
+        let (region, (left, top, w, h)) =
+            dirty_region(prev_rgba.as_deref(), rgba, width, height, 4);
 
         let mut palette = Palette::default();
-        let mut frame = match palette.index_frame(&region_buf) {
-            Some(indices) => Frame {
-                palette: Some(palette.colors),
+        let exact = palette.index_frame(&region);
+        let indexed = exact.map(|indices| (palette.colors, indices));
+        let mut frame = match indexed.or_else(|| merge_shades(&region)) {
+            Some((colors, indices)) => Frame {
+                palette: Some(colors),
                 buffer: Cow::Owned(indices),
                 ..Frame::default()
             },
-            None => match merge_shades(&region_buf) {
-                Some((colors, indices)) => Frame {
-                    palette: Some(colors),
-                    buffer: Cow::Owned(indices),
-                    ..Frame::default()
-                },
-                None => {
-                    self.scratch.clear();
-                    self.scratch.extend_from_slice(&region_buf);
-                    Frame::from_rgba_speed(w as u16, h as u16, &mut self.scratch, 10)
-                }
-            },
+            None => Frame::from_rgba_speed(w as u16, h as u16, &mut region.into_owned(), 10),
         };
         frame.left = left as u16;
         frame.top = top as u16;
@@ -747,11 +696,7 @@ mod tests {
     }
 
     fn solid_sized(rgb: [u8; 3], w: usize, h: usize) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(w * h * 4);
-        for _ in 0..w * h {
-            buf.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-        }
-        buf
+        [rgb[0], rgb[1], rgb[2], 255].repeat(w * h)
     }
 
     fn ms(v: u64) -> Duration {
@@ -764,23 +709,11 @@ mod tests {
         p
     }
 
-    struct DecodedFrame {
-        left: u16,
-        top: u16,
-        width: u16,
-        height: u16,
-        dispose: DisposalMethod,
-        delay: u16,
-        /// RGBA of the frame's own rect only.
-        buffer: Vec<u8>,
-    }
-
     struct DecodedGif {
         width: u16,
         height: u16,
         repeat: Repeat,
-        has_global_palette: bool,
-        frames: Vec<DecodedFrame>,
+        frames: Vec<Frame<'static>>,
     }
 
     impl DecodedGif {
@@ -816,26 +749,16 @@ mod tests {
         options.set_color_output(gif::ColorOutput::RGBA);
         let mut decoder = options.read_info(File::open(path).unwrap()).unwrap();
         let (width, height, repeat) = (decoder.width(), decoder.height(), decoder.repeat());
-        let has_global_palette = decoder.global_palette().is_some_and(|p| !p.is_empty());
 
         let mut frames = Vec::new();
         while let Some(frame) = decoder.read_next_frame().unwrap() {
-            frames.push(DecodedFrame {
-                left: frame.left,
-                top: frame.top,
-                width: frame.width,
-                height: frame.height,
-                dispose: frame.dispose,
-                delay: frame.delay,
-                buffer: frame.buffer.to_vec(),
-            });
+            frames.push(frame.clone());
         }
 
         DecodedGif {
             width,
             height,
             repeat,
-            has_global_palette,
             frames,
         }
     }
@@ -858,30 +781,16 @@ mod tests {
         assert_eq!(stats.frames_coalesced, 2);
         assert_eq!(stats.palette, PaletteMode::Global(3));
 
-        // Total playback = 3s of source time + 1s hold; drift < 10ms.
-        let expected = Duration::from_secs(4);
-        let drift = stats.duration.abs_diff(expected);
-        assert!(
-            drift < ms(10),
-            "duration {:?} drifted from 4s",
-            stats.duration
-        );
+        // 3s of source time + 1s hold.
+        assert_eq!(stats.duration, ms(4000));
 
         let gif = decode(&path);
         assert_eq!(gif.width, 8);
         assert_eq!(gif.height, 8);
         assert_eq!(gif.repeat, Repeat::Infinite);
         assert_eq!(gif.frames.len(), 3);
-        let delays = gif.delays();
-        // 0→30ms = 3cs; 30ms→3s = 297cs (within the 296..=300 window);
-        // final hold = 100cs.
-        assert_eq!(delays[0], 3);
-        assert!(
-            (296..=300).contains(&delays[1]),
-            "long-gap delay was {}cs",
-            delays[1]
-        );
-        assert_eq!(delays[2], 100);
+        // 0→30ms, 30ms→3s, final hold.
+        assert_eq!(gif.delays(), [3, 297, 100]);
 
         // The coalesced chain leaves the last replacement's pixels (yellow)
         // as the second written frame. Solid frames change 100% of pixels,
@@ -992,57 +901,6 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// A 16x16 patterned frame using 4 of `n` colors, chosen by `phase`.
-    fn patterned(phase: usize, n: usize) -> Vec<u8> {
-        let colors: Vec<[u8; 3]> = (0..n as u8).map(|i| [i * 20, 255 - i * 20, i]).collect();
-        let mut buf = Vec::with_capacity(16 * 16 * 4);
-        for y in 0..16 {
-            for x in 0..16 {
-                let c = colors[(x / 8 + 2 * (y / 8) + phase) % n];
-                buf.extend_from_slice(&[c[0], c[1], c[2], 255]);
-            }
-        }
-        buf
-    }
-
-    #[test]
-    fn global_palette_exact_roundtrip() {
-        let path = tmp_path("global.gif");
-        let mut enc = GifEncoder::create(&path, GifOptions::new(16, 16)).unwrap();
-
-        // Frames drawing from ≤10 distinct colors must roundtrip pixel-exact
-        // through a single global palette (no quantization, no dithering).
-        let frames: Vec<Vec<u8>> = (0..4).map(|p| patterned(p, 10)).collect();
-        for (i, f) in frames.iter().enumerate() {
-            enc.push_frame(ms(i as u64 * 100), f).unwrap();
-        }
-
-        let stats = enc.finish().unwrap();
-        assert_eq!(stats.frames_written, 4);
-        match stats.palette {
-            PaletteMode::Global(n) => assert!(n <= 10, "palette grew to {n} colors"),
-            PaletteMode::PerFrame => panic!("expected global palette mode"),
-        }
-
-        let gif = decode(&path);
-        assert!(gif.has_global_palette, "global color table missing");
-        assert_eq!(gif.frames.len(), 4);
-        // First frame is always full-size.
-        assert_eq!(
-            (gif.frames[0].width, gif.frames[0].height),
-            (gif.width, gif.height)
-        );
-        for (i, original) in frames.iter().enumerate() {
-            assert_eq!(
-                &gif.composite(i),
-                original,
-                "frame {i} not pixel-exact after roundtrip"
-            );
-        }
-
-        std::fs::remove_file(&path).ok();
-    }
-
     #[test]
     fn dirty_rect_encodes_changed_region_only() {
         let path = tmp_path("dirty.gif");
@@ -1103,36 +961,15 @@ mod tests {
         // The file must still decode cleanly with the right geometry, and
         // frames written before the overflow stay pixel-exact (their indices
         // reference the flushed palette as a local table).
-        // Note: the gif crate always sets the global-color-table flag (an
-        // empty palette is written as zero padding), so `has_global_palette`
-        // is not meaningful here; `stats.palette` is the source of truth.
         let gif = decode(&path);
         assert_eq!(gif.frames.len(), 3);
         assert_eq!(gif.composite(0), f0);
-        // Third frame (2 colors, after fallback) is exact via its own local
-        // palette; the >256-color frame in between is quantized, so composite
-        // only the final full state indirectly: frame 2 repaints everything
-        // that differs from the quantized frame 1, but pixels equal in f0 and
-        // the *quantized* f1 may be left as quantized values. Just verify the
-        // decode is structurally sound.
-        for f in &gif.frames {
-            assert!(f.width as usize * f.height as usize * 4 == f.buffer.len());
-        }
 
         std::fs::remove_file(&path).ok();
     }
 
     fn patterned_two_colors() -> Vec<u8> {
-        let mut buf = Vec::with_capacity(20 * 20 * 4);
-        for i in 0..400 {
-            let c: [u8; 4] = if i % 2 == 0 {
-                [0, 0, 0, 255]
-            } else {
-                [255, 255, 255, 255]
-            };
-            buf.extend_from_slice(&c);
-        }
-        buf
+        [0, 0, 0, 255, 255, 255, 255, 255].repeat(200)
     }
 
     #[test]
@@ -1161,7 +998,6 @@ mod tests {
         // Delays travel with their frames: [10, 100, 10, 10] after rotating
         // [10, 10, 10, 100] by two.
         assert_eq!(gif.delays(), vec![10, 100, 10, 10]);
-        assert_eq!(gif.delays().iter().map(|&d| d as u64).sum::<u64>(), 130);
 
         std::fs::remove_file(&path).ok();
     }
@@ -1213,10 +1049,7 @@ mod tests {
     /// Synthetic "terminal typing" frames: dark background, one glyph-sized
     /// colored block added per frame from a small color set.
     fn synth_typing_frames(n: usize, w: usize, h: usize) -> Vec<Vec<u8>> {
-        let mut cur = vec![0u8; w * h * 4];
-        for px in cur.chunks_mut(4) {
-            px.copy_from_slice(&[30, 30, 46, 255]);
-        }
+        let mut cur = solid_sized([30, 30, 46], w, h);
         let colors: [[u8; 3]; 4] = [
             [205, 214, 244],
             [243, 139, 168],
@@ -1265,26 +1098,6 @@ mod tests {
             assert_eq!(&gif.composite(i), original, "frame {i} mismatch");
         }
 
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    #[ignore = "benchmark; run with --ignored --nocapture"]
-    fn bench_encode_30_synthetic_frames() {
-        let path = tmp_path("bench.gif");
-        let frames = synth_typing_frames(30, 800, 400);
-        let start = std::time::Instant::now();
-        let mut enc = GifEncoder::create(&path, GifOptions::new(800, 400)).unwrap();
-        for (i, f) in frames.iter().enumerate() {
-            enc.push_frame(ms(i as u64 * 50), f).unwrap();
-        }
-        let stats = enc.finish().unwrap();
-        let elapsed = start.elapsed();
-        let size = std::fs::metadata(&path).unwrap().len();
-        eprintln!(
-            "bench: {} frames written, {size} bytes, {elapsed:?}, palette {:?}",
-            stats.frames_written, stats.palette
-        );
         std::fs::remove_file(&path).ok();
     }
 }

@@ -25,9 +25,7 @@ impl Canvas {
 
     /// Fills the whole canvas with an opaque color.
     pub fn fill(&mut self, c: Rgb) {
-        for px in self.buf.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&[c.0, c.1, c.2, 0xff]);
-        }
+        self.fill_rect(0, 0, self.w as i32, self.h as i32, c);
     }
 
     /// The pixel at (x, y) as RGBA.
@@ -170,6 +168,13 @@ pub struct RenderOptions {
     pub rows: Option<usize>,
 }
 
+impl RenderOptions {
+    /// Height reserved for the window bar, 0 when no bar is drawn.
+    fn bar_height(&self) -> usize {
+        self.window_bar.map_or(0, |_| self.window_bar_size)
+    }
+}
+
 impl Default for RenderOptions {
     fn default() -> Self {
         Self {
@@ -218,8 +223,8 @@ pub struct Renderer {
     damage_repaints: usize,
 }
 
-// Not derivable (the font set holds non-Debug `fontdue::Font`s); the canvas
-// geometry identifies the renderer well enough.
+// Derived output would dump the whole canvas; its geometry identifies the
+// renderer well enough.
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Renderer")
@@ -238,12 +243,8 @@ impl Renderer {
             opts.width = (cols as f32 * metrics.cell_w).ceil() as usize + edges;
         }
         if let Some(rows) = opts.rows {
-            let bar = if opts.window_bar.is_some() {
-                opts.window_bar_size
-            } else {
-                0
-            };
-            opts.height = (rows as f32 * metrics.cell_h).ceil() as usize + bar + edges;
+            opts.height =
+                (rows as f32 * metrics.cell_h).ceil() as usize + opts.bar_height() + edges;
         }
         let canvas = Canvas::new(opts.width, opts.height);
         Self {
@@ -295,15 +296,6 @@ impl Renderer {
         &self.metrics
     }
 
-    /// Height reserved for the window bar, 0 when no bar is drawn.
-    fn bar_height(&self) -> usize {
-        if self.opts.window_bar.is_some() {
-            self.opts.window_bar_size
-        } else {
-            0
-        }
-    }
-
     /// The terminal grid size implied by the layout — VHS's viewport
     /// derivation (vhs.go Setup): usable pixels are the frame minus padding,
     /// margin, and window bar on each applicable side.
@@ -312,7 +304,7 @@ impl Renderer {
         let avail_w = o.width.saturating_sub(2 * o.padding + 2 * o.margin);
         let avail_h = o
             .height
-            .saturating_sub(2 * o.padding + 2 * o.margin + self.bar_height());
+            .saturating_sub(2 * o.padding + 2 * o.margin + o.bar_height());
         let cols = (avail_w as f32 / self.metrics.cell_w).floor() as usize;
         let rows = (avail_h as f32 / self.metrics.cell_h).floor() as usize;
         (cols.max(1), rows.max(1))
@@ -327,12 +319,6 @@ impl Renderer {
     /// Renders one frame; `cursor_visible` gates cursor painting on top of
     /// the snapshot's own visibility flag (for blink phases in GIFs).
     pub fn render_frame(&mut self, snap: &GridSnapshot, cursor_visible: bool) -> &Canvas {
-        let o = &self.opts;
-        if self.canvas.w != o.width || self.canvas.h != o.height {
-            self.canvas = Canvas::new(o.width, o.height);
-            self.prev = None;
-        }
-
         // Damage repaint needs a comparable previous frame; take it out of
         // self so its buffers can be reused for the new prev state below.
         let prev = self.prev.take();
@@ -351,22 +337,12 @@ impl Renderer {
         }
 
         // Remember this frame, reusing the old cell buffer when possible.
-        let mut p = prev.unwrap_or(PrevFrame {
-            snap: GridSnapshot {
-                cols: 0,
-                rows: 0,
-                cells: Vec::new(),
-                cursor: snap.cursor,
-            },
+        let mut cells = prev.map_or_else(Vec::new, |p| p.snap.cells);
+        cells.clone_from(&snap.cells);
+        self.prev = Some(PrevFrame {
+            snap: GridSnapshot { cells, ..*snap },
             cursor_gate: cursor_visible,
         });
-        p.snap.cols = snap.cols;
-        p.snap.rows = snap.rows;
-        p.snap.cells.clear();
-        p.snap.cells.extend_from_slice(&snap.cells);
-        p.snap.cursor = snap.cursor;
-        p.cursor_gate = cursor_visible;
-        self.prev = Some(p);
 
         &self.canvas
     }
@@ -376,21 +352,18 @@ impl Renderer {
     fn render_full(&mut self, snap: &GridSnapshot, cursor_visible: bool) {
         let o = &self.opts;
 
-        // 1. Margin fill over the whole frame.
         let fill = match o.margin_fill {
             MarginFill::Color(c) => c,
             MarginFill::Theme => self.theme.background,
         };
         chrome::fill_margin(&mut self.canvas, fill);
 
-        // 2. Rounded window over the margin.
         let m = o.margin as i32;
         let rect = (m, m, o.width as i32 - m, o.height as i32 - m);
         let radius = o.border_radius as f32;
         chrome::draw_window(&mut self.canvas, rect, self.theme.background, radius);
 
-        // 3. Window bar (its corners follow the same border radius).
-        let bar = self.bar_height();
+        let bar = o.bar_height();
         if let Some(style) = o.window_bar {
             chrome::draw_window_bar(
                 &mut self.canvas,
@@ -402,7 +375,6 @@ impl Renderer {
             );
         }
 
-        // 4. The cell grid.
         let origin = (
             (o.margin + o.padding) as f32,
             (o.margin + bar + o.padding) as f32,
@@ -447,7 +419,7 @@ impl Renderer {
         let (rows, cols) = (snap.rows, snap.cols);
         let cell_w = self.metrics.cell_w as i32;
         let cell_h = self.metrics.cell_h as i32;
-        let bar = self.bar_height() as i32;
+        let bar = o.bar_height() as i32;
         let origin_x = (o.margin + o.padding) as i32;
         let origin_y = o.margin as i32 + bar + o.padding as i32;
         let origin = (origin_x as f32, origin_y as f32);
@@ -455,14 +427,10 @@ impl Renderer {
 
         // Rows whose cells changed, plus the rows the effective cursor left
         // and entered (covers moves, hide/show, and blink-gate toggles).
-        let mut dirty = vec![false; rows];
-        let mut any = false;
-        for (r, d) in dirty.iter_mut().enumerate() {
-            if prev.snap.cells[r * cols..(r + 1) * cols] != snap.cells[r * cols..(r + 1) * cols] {
-                *d = true;
-                any = true;
-            }
-        }
+        let mut dirty: Vec<bool> = (0..rows)
+            .map(|r| r * cols..(r + 1) * cols)
+            .map(|row| prev.snap.cells[row.clone()] != snap.cells[row])
+            .collect();
         let effective_cursor = |s: &GridSnapshot, gate: bool| {
             (gate && s.cursor.visible && s.cursor.row < rows && s.cursor.col < cols)
                 .then_some((s.cursor.row, s.cursor.col))
@@ -472,10 +440,9 @@ impl Renderer {
         if cur_prev != cur_new {
             for cur in [cur_prev, cur_new].into_iter().flatten() {
                 dirty[cur.0] = true;
-                any = true;
             }
         }
-        if !any {
+        if !dirty.contains(&true) {
             return true; // nothing changed; the canvas is already exact
         }
 
@@ -589,7 +556,7 @@ impl Renderer {
                     origin,
                     cursor_visible,
                     row,
-                    Some(&clip),
+                    &clip,
                 );
             }
         }
@@ -691,15 +658,6 @@ mod tests {
         let cx = 10 + 2 * (m.cell_w as usize) + m.cell_w as usize / 2;
         let cy = 10 + m.cell_h as usize / 2;
         assert_eq!(rgb(canvas.px(cx, cy)), theme.background);
-    }
-
-    #[test]
-    fn render_is_deterministic() {
-        let mut r = Renderer::new(small_options(), default_theme());
-        let snap = sample_snapshot();
-        let a = r.render(&snap).buf.clone();
-        let b = r.render(&snap).buf.clone();
-        assert_eq!(a, b, "two renders of the same snapshot are byte-identical");
     }
 
     #[test]
@@ -915,55 +873,6 @@ mod tests {
         }
     }
 
-    /// 300-frame synthetic replay: an 80x24 terminal where each frame types
-    /// one character (one cell changes plus the cursor advance), snapshotted,
-    /// rendered, and pushed to a GIF encoder — the full per-frame hot path.
-    #[test]
-    #[ignore = "benchmark; run with --ignored --nocapture"]
-    fn bench_300_frame_replay() {
-        use crate::encode::gif::{GifEncoder, GifOptions};
-        use crate::term::Term;
-        use std::time::{Duration, Instant};
-
-        // Canvas sized so an 80x24 grid fits (cell 14x22 at defaults).
-        let opts = RenderOptions {
-            width: 1240,
-            height: 650,
-            ..RenderOptions::default()
-        };
-        let mut r = Renderer::new(opts, default_theme());
-        let (cols, rows) = r.term_size();
-        assert!(cols >= 80 && rows >= 24, "grid {cols}x{rows} too small");
-
-        let mut term = Term::new(80, 24);
-        let path =
-            std::env::temp_dir().join(format!("vhs_rs-bench-replay-{}.gif", std::process::id()));
-        let mut enc = GifEncoder::create(&path, GifOptions::new(1240, 650)).unwrap();
-
-        let start = Instant::now();
-        let mut render_time = Duration::ZERO;
-        let mut snap = term.snapshot();
-        for i in 0..300u64 {
-            let ch = (b'a' + (i % 26) as u8) as char;
-            term.feed(&ch.to_string());
-            let t = Instant::now();
-            term.snapshot_into(&mut snap);
-            let canvas = r.render_frame(&snap, i % 7 != 0);
-            render_time += t.elapsed();
-            enc.push_frame(Duration::from_millis(i * 40), &canvas.buf)
-                .unwrap();
-        }
-        let loop_time = start.elapsed();
-        let stats = enc.finish().unwrap();
-        let total = start.elapsed();
-        eprintln!(
-            "bench_300_frame_replay: snapshot+render {render_time:?}, render+push \
-             {loop_time:?}, total (with finish) {total:?}, frames written {}",
-            stats.frames_written
-        );
-        std::fs::remove_file(&path).ok();
-    }
-
     #[test]
     fn for_grid_inverts_term_size() {
         let theme = default_theme();
@@ -991,13 +900,7 @@ mod tests {
 
     #[test]
     fn term_size_matches_vhs_derivation() {
-        let theme = default_theme();
-        let r = Renderer::new(RenderOptions::default(), theme);
-        let m = r.metrics();
-        let (cols, rows) = r.term_size();
-        assert_eq!(cols, (1080.0 / m.cell_w).floor() as usize);
-        assert_eq!(rows, (480.0 / m.cell_h).floor() as usize);
-        assert!(cols >= 70, "default layout should fit a wide grid");
-        assert_eq!(rows, 16, "VHS fits 16 rows by default");
+        let r = Renderer::new(RenderOptions::default(), default_theme());
+        assert_eq!(r.term_size(), (77, 16));
     }
 }

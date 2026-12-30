@@ -60,6 +60,14 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Parse errors as `--json` output and the repl report them.
+pub(crate) fn errors_json(errors: &[ParseError]) -> serde_json::Value {
+    errors
+        .iter()
+        .map(|e| serde_json::json!({"line": e.token.line, "col": e.token.column, "message": e.msg}))
+        .collect()
+}
+
 /// Number of columns the line-number gutter occupies (VHS's ErrorColumnOffset).
 const ERROR_COLUMN_OFFSET: usize = 5;
 

@@ -1,6 +1,7 @@
 // Serve only the packed release artifacts. This exercises npm's actual optional
 // dependency selection without publishing test packages or using workspace links.
 import { createServer } from "node:http";
+import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -11,13 +12,11 @@ import {
   readdir,
   rm,
   mkdir,
-  access,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 const exec = promisify(execFile);
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const root = resolve(import.meta.dirname, "../..");
 const consumer = await mkdtemp(join(tmpdir(), "vhs-npm-consumer-"));
 const artifacts = join(root, "npm/artifacts");
 const packages = new Map();
@@ -164,14 +163,7 @@ console.log(await check({ tape: 'Screen' }));
     console.error(error.stdout, error.stderr);
     throw error;
   }
-  let forbidden = false;
-  try {
-    await access(marker);
-    forbidden = true;
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  if (forbidden)
+  if (existsSync(marker))
     throw new Error("Consumer invoked Cargo, rustc, or a global vhs-rs");
   console.log(
     "Packed package verified offline; no Rust compiler or global binary invoked.",

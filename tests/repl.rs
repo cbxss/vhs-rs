@@ -1,41 +1,13 @@
 //! CLI-level tests for the line-oriented `vhs-rs repl` protocol.
 
-use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 
-fn vhs_rs() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_vhs-rs"))
-}
-
-fn scratch(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("vhs_rs-repl-{tag}-{}", std::process::id()));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).expect("clear scratch");
-    }
-    std::fs::create_dir_all(&dir).expect("create scratch");
-    dir
-}
+mod common;
+use common::{scratch, vhs_rs, with_stdin};
 
 fn repl_in(dir: &Path, input: &str, extra_args: &[&str]) -> Output {
-    let mut cmd = vhs_rs();
-    cmd.arg("repl")
-        .arg("--quiet")
-        .args(extra_args)
-        .current_dir(dir);
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn vhs-rs repl");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(input.as_bytes())
-        .expect("write repl input");
-    child.wait_with_output().expect("wait for repl")
+    with_stdin(dir, &[&["repl", "--quiet"], extra_args].concat(), input)
 }
 
 fn json_lines(out: &Output) -> Vec<serde_json::Value> {

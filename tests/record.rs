@@ -1,16 +1,12 @@
 //! `vhs-rs record` driven through a real PTY, as a person would use it.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use vhs_rs::session::Session;
 
-fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vhs_rs-record-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+mod common;
+use common::{scratch, vhs_rs};
 
 /// A user's terminal, 100x30, running `vhs-rs record ARGS` in `dir`.
 fn start(dir: &Path, args: &str) -> Session {
@@ -87,7 +83,7 @@ async fn records_a_shell_session() {
     );
 
     // The recording re-renders, and the closing `exit` isn't in it.
-    let out = Command::new(env!("CARGO_BIN_EXE_vhs-rs"))
+    let out = vhs_rs()
         .args(["render", "s.jsonl", "-o", "s.txt"])
         .current_dir(&dir)
         .output()
@@ -125,7 +121,7 @@ fn refuses_before_recording() {
         (&["record", "--theme", "nope"], 2, "unknown theme"),
         (&["record", "--save", "x.txt"], 2, ".jsonl"),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_vhs-rs"))
+        let out = vhs_rs()
             .args(args)
             .current_dir(&dir)
             .stdin(std::process::Stdio::null())

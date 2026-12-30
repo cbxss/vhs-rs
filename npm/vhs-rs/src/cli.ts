@@ -6,17 +6,13 @@ try {
   const child = spawn(resolveBinary(), process.argv.slice(2), {
     stdio: "inherit",
   });
-  const forwardInt = () => child.kill("SIGINT");
-  const forwardTerm = () => child.kill("SIGTERM");
-  process.on("SIGINT", forwardInt);
-  process.on("SIGTERM", forwardTerm);
+  for (const signal of ["SIGINT", "SIGTERM"] as const)
+    process.on(signal, () => child.kill(signal));
   child.on("error", (error) => {
     console.error(error.message);
     process.exitCode = 4;
   });
   child.on("close", (code, signal) => {
-    process.off("SIGINT", forwardInt);
-    process.off("SIGTERM", forwardTerm);
     process.exitCode = code ?? (signal === "SIGINT" ? 130 : 143);
   });
 } catch (error) {

@@ -37,9 +37,6 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     };
 
     let value: f64 = num.parse().ok()?;
-    if !value.is_finite() || value < 0.0 {
-        return None;
-    }
     // try_from, not from: `from_secs_f64` PANICS on values that overflow
     // Duration (e.g. `Sleep 1e23`), and tapes are untrusted input.
     Duration::try_from_secs_f64(value * scale_ms / 1000.0).ok()
