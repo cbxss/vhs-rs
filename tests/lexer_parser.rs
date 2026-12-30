@@ -871,6 +871,18 @@ fn test_assert_requires_regex() {
     assert_eq!(errors[0].msg, "Assert expects /regex/");
 }
 
+/// The backslash used to swallow the line break, or crash at end of input.
+#[test]
+fn test_regex_ending_in_backslash() {
+    let errors = parse_errors_of("Wait /foo\\");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].msg.starts_with("Invalid regular expression"));
+
+    let errors = parse_errors_of("Wait /foo\\\nBogus\n");
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert_eq!(errors[1].msg, "Invalid command: Bogus");
+}
+
 #[test]
 fn test_assert_rejects_bad_regex() {
     let errors = parse_errors_of("Assert /foo(/");

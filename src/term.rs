@@ -97,12 +97,7 @@ impl Term {
     /// Wide characters keep avt's occupancy convention: the leading cell has
     /// `width == 2` and the following continuation cell has `width == 0`.
     pub fn snapshot(&self) -> GridSnapshot {
-        let mut out = GridSnapshot {
-            cols: 0,
-            rows: 0,
-            cells: Vec::new(),
-            cursor: self.cursor(),
-        };
+        let mut out = GridSnapshot::default();
         self.snapshot_into(&mut out);
         out
     }

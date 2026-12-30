@@ -47,18 +47,15 @@ say "downloading $asset ($tag)"
 curl -fsSL "https://github.com/$REPO/releases/download/$tag/$asset" -o "$tmp/$asset" ||
   die "download failed: https://github.com/$REPO/releases/download/$tag/$asset"
 
-# Verify the download against its published checksum. Releases before v0.3.1
-# have none.
-if curl -fsSL "https://github.com/$REPO/releases/download/$tag/$asset.sha256" -o "$tmp/$asset.sha256" 2>/dev/null; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$tmp" && sha256sum -c "$asset.sha256" >/dev/null) || die "checksum mismatch for $asset"
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "$tmp" && shasum -a 256 -c "$asset.sha256" >/dev/null) || die "checksum mismatch for $asset"
-  else
-    say "note: no sha256sum or shasum found; checksum not verified"
-  fi
+# Verify the download against its published checksum.
+curl -fsSL "https://github.com/$REPO/releases/download/$tag/$asset.sha256" -o "$tmp/$asset.sha256" ||
+  die "could not download the checksum for $asset ($tag); nothing was installed"
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$tmp" && sha256sum -c "$asset.sha256" >/dev/null) || die "checksum mismatch for $asset"
+elif command -v shasum >/dev/null 2>&1; then
+  (cd "$tmp" && shasum -a 256 -c "$asset.sha256" >/dev/null) || die "checksum mismatch for $asset"
 else
-  say "note: $tag has no published checksum; not verified"
+  say "note: no sha256sum or shasum found; checksum not verified"
 fi
 
 tar -xzf "$tmp/$asset" -C "$tmp"

@@ -253,6 +253,8 @@ pub struct GifEncoder {
     sink: Sink,
     opts: GifOptions,
     pending: Option<PendingFrame>,
+    /// Latest pushed timestamp, coalesced frames included.
+    last: Duration,
     /// `Frame::from_rgba_speed` consumes/overwrites its input buffer, so
     /// pixels are copied here before quantization.
     scratch: Vec<u8>,
@@ -407,6 +409,7 @@ impl GifEncoder {
             },
             opts,
             pending: None,
+            last: Duration::ZERO,
             scratch: Vec::new(),
             spare: Vec::new(),
             delay_error: 0.0,
@@ -444,6 +447,7 @@ impl GifEncoder {
             ));
         }
 
+        self.last = self.last.max(timestamp);
         let Some(pending) = self.pending.as_mut() else {
             let mut buf = std::mem::take(&mut self.spare);
             buf.clear();
@@ -488,16 +492,16 @@ impl GifEncoder {
         Ok(())
     }
 
-    /// Flushes the pending frame with `last_frame_hold`, applies any loop
-    /// offset, and finalizes the file, returning encoding statistics.
+    /// Shows the pending frame until the last pushed timestamp plus
+    /// `last_frame_hold`, applies any loop offset, and finalizes the file, returning encoding statistics.
     ///
     /// # Errors
     /// Returns any I/O error from writing the remaining frames or
     /// finalizing the file.
     pub fn finish(mut self) -> io::Result<GifStats> {
-        let hold = self.opts.last_frame_hold;
-        if self.pending.is_some() {
-            self.write_pending(hold)?;
+        if let Some(pending) = &self.pending {
+            let held = self.last.saturating_sub(pending.timestamp);
+            self.write_pending(held + self.opts.last_frame_hold)?;
         }
 
         let width = self.opts.width as usize;

@@ -351,22 +351,12 @@ impl Renderer {
         }
 
         // Remember this frame, reusing the old cell buffer when possible.
-        let mut p = prev.unwrap_or(PrevFrame {
-            snap: GridSnapshot {
-                cols: 0,
-                rows: 0,
-                cells: Vec::new(),
-                cursor: snap.cursor,
-            },
+        let mut cells = prev.map_or_else(Vec::new, |p| p.snap.cells);
+        cells.clone_from(&snap.cells);
+        self.prev = Some(PrevFrame {
+            snap: GridSnapshot { cells, ..*snap },
             cursor_gate: cursor_visible,
         });
-        p.snap.cols = snap.cols;
-        p.snap.rows = snap.rows;
-        p.snap.cells.clear();
-        p.snap.cells.extend_from_slice(&snap.cells);
-        p.snap.cursor = snap.cursor;
-        p.cursor_gate = cursor_visible;
-        self.prev = Some(p);
 
         &self.canvas
     }
