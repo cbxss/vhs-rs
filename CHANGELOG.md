@@ -6,6 +6,8 @@
 - GIFs and videos show the current screen as soon as `Show` runs. Work done while hidden stayed missing until the program printed again.
 - The pause at the end of a tape is kept in GIFs when the cursor doesn't blink, when a program hides it, and when the pause is longer than 30 seconds.
 - `install.sh` stops when it can't download the checksum. It used to install without checking.
+- `ScrollUp` and `ScrollDown` work when a program's request for mouse input arrives in two pieces.
+- `render` reports a damaged last line in a `.jsonl` recording when the line is valid JSON but not a valid event. It used to be ignored.
 
 ## 0.4.0 (2026-12-25)
 

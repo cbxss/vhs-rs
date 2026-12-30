@@ -19,7 +19,7 @@ pub(crate) struct Scanner {
     seq: String,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy)]
 enum State {
     #[default]
     Text,
@@ -32,7 +32,7 @@ enum State {
     StringEscape(bool),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Query {
     /// `CSI` parameters and final byte.
     Csi(String),

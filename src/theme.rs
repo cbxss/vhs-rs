@@ -108,7 +108,7 @@ impl<'de> serde::Deserialize<'de> for Theme {
 /// Raw JSON form of a theme: every field optional so partial inline themes
 /// (`Set Theme {"background": "#171717"}`) overlay the default theme, exactly
 /// like VHS unmarshalling into its current Theme struct.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawTheme {
     name: Option<String>,

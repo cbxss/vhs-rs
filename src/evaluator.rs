@@ -96,7 +96,7 @@ impl StepFailure {
 
 /// What ended a [`wait_for`]: the pattern matched, the deadline passed, or
 /// the child exited (and the pattern can never match).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum WaitOutcome {
     Matched,
     TimedOut,
