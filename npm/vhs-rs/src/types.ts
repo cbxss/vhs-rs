@@ -3,7 +3,8 @@ export type RunStatus =
   | "assert_failed"
   | "wait_timeout"
   | "runtime_error"
-  | "parse_error";
+  | "parse_error"
+  | "command_failed";
 export interface Diagnostic {
   line: number;
   col: number;
@@ -37,6 +38,14 @@ export interface CommandRecord {
   elapsed_ms: number;
   detail?: Record<string, unknown>;
 }
+/** How the program given to `exec` ended. */
+export type ProcessResult = { argv: string[] } & (
+  | { status: "exited"; exit_code: number }
+  /** `signal_name` is missing for signals without a name. */
+  | { status: "signaled"; signal: number; signal_name?: string }
+  /** vhs-rs stopped the program: a check failed or the time ran out. */
+  | { status: "unfinished" }
+);
 export interface RunReport {
   version: 1;
   tape: string;
@@ -44,6 +53,8 @@ export interface RunReport {
   exit_code: number;
   duration_ms?: number;
   term?: { cols: number; rows: number; shell: string };
+  /** Only from `exec`, and only if the program could be started. */
+  process?: ProcessResult;
   commands: CommandRecord[];
   artifacts: Artifact[];
   failure?: Failure & { command_index?: number };
@@ -74,6 +85,12 @@ export interface RunFileOptions extends ProcessOptions {
 }
 export interface RunOptions extends RunFileOptions {
   tape: string;
+}
+export interface ExecOptions extends RunFileOptions {
+  /** Tape source that sends keys to the program and checks its screen. */
+  tape?: string;
+  /** Files to write, in any format a tape's `Output` accepts. */
+  outputs?: string[];
 }
 export interface SessionOptions extends ProcessOptions {
   record?: string;

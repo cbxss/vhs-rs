@@ -15,13 +15,16 @@ dependencies. Keep optional dependencies enabled. Execution works offline after
 installation. Unsupported platforms and missing binary packages fail explicitly.
 
 ```ts
-import { run, runFile, check, createSession, render } from "@cbxss/vhs-rs";
+import { run, runFile, exec, check, createSession, render } from "@cbxss/vhs-rs";
 
 const report = await run({
   tape: 'Type "echo $((6 * 7))"\nEnter\nWait\nAssert /(?m)^42$/\n',
   timeoutMs: 30_000,
 });
 if (report.status !== "success") console.error(report.failure);
+
+const tests = await exec(["cargo", "test"], { outputs: ["tests.gif"] });
+if (tests.process?.status === "exited") console.log(tests.process.exit_code);
 
 const session = await createSession({
   cwd: process.cwd(),
@@ -42,8 +45,14 @@ try {
 await render("session.jsonl", { outputs: ["replay.gif", "final.txt"] });
 ```
 
+`exec(command, options)` runs one program directly, without a shell, and waits
+for it to exit. The report's `process` has its own `exit_code`, or `signal` if it
+was killed; `unfinished` means vhs-rs stopped it, for example on a timeout. A
+failing program gives the report status `command_failed` and doesn't throw. With
+`tape`, keys are sent and the screen is checked while it runs.
+
 `runFile(path, options)` reads a tape file; `check({ tape })` returns diagnostics.
-`run`/`runFile` return a report even for parse errors, assertion failures, wait
+`run`/`runFile`/`exec` return a report even for parse errors, assertion failures, wait
 timeouts and ordinary runtime errors. Transport/startup errors and cancellation
 throw `VhsError`, with a stable `reason` and optional `detail`/`report`.
 
@@ -91,5 +100,5 @@ failed render throws and may have written partial artifacts.
 
 Screen assertions include echoed input and earlier output. Use anchored output
 lines or computed markers, and clear stale output when necessary. Session/tape
-success does not check each shell command's exit status; print and assert on
-that status explicitly when it matters.
+success does not check each shell command's exit status; use `exec`, or print
+and assert on that status explicitly when it matters.
