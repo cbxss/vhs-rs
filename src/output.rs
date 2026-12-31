@@ -26,7 +26,9 @@ pub(crate) fn shell_marks(
             // PS0 needs bash 4.4. macOS ships 3.2, where a DEBUG trap that
             // removes itself does the job; each prompt sets it again. `set -T`
             // extends it to a command line that is only a `( subshell )`.
-            let prompt = r#"printf '\033]133;A\007'; ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404)) && set -T && trap 'trap - DEBUG; printf "\033]133;C\007" >/dev/tty' DEBUG"#;
+            // The trap skips the prompt's own printf, which runs first when
+            // the line entered ran nothing.
+            let prompt = r#"printf '\033]133;A\007'; ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404)) && set -T && trap 'trap - DEBUG; [[ $BASH_COMMAND == *"133;A"* ]] || printf "\033]133;C\007" >/dev/tty' DEBUG"#;
             let env = [("PROMPT_COMMAND", prompt), ("PS0", r"\e]133;C\a")];
             let env = env.map(|(k, v)| (k.to_string(), v.to_string()));
             (Vec::new(), env.to_vec())
