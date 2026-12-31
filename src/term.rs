@@ -19,8 +19,17 @@ impl Term {
     /// Creates a `cols × rows` terminal with no scrollback (vhs_rs only ever
     /// inspects the visible screen; dropping scrollback keeps memory flat).
     pub fn new(cols: usize, rows: usize) -> Self {
+        Self::with_scrollback(cols, rows, 0)
+    }
+
+    /// As [`Term::new`], keeping up to `lines` that scroll off the top for
+    /// [`Term::all_text`].
+    pub(crate) fn with_scrollback(cols: usize, rows: usize, lines: usize) -> Self {
         Self {
-            vt: Vt::builder().size(cols, rows).scrollback_limit(0).build(),
+            vt: Vt::builder()
+                .size(cols, rows)
+                .scrollback_limit(lines)
+                .build(),
         }
     }
 
@@ -108,6 +117,37 @@ impl Term {
             .collect();
 
         lines.join("\n")
+    }
+
+    /// [`Term::text`], preceded by the lines kept in scrollback.
+    pub(crate) fn all_text(&self) -> String {
+        let lines: Vec<String> = self
+            .vt
+            .lines()
+            .map(|line| line.text().trim_end().to_string())
+            .collect();
+
+        lines.join("\n")
+    }
+
+    /// [`Term::snapshot`], with the lines kept in scrollback above the screen.
+    pub(crate) fn all_lines(&self) -> GridSnapshot {
+        let (cols, rows) = self.vt.size();
+        let mut cells = Vec::new();
+        for line in self.vt.lines() {
+            let start = cells.len();
+            cells.extend(line.cells().iter().take(cols).map(convert_cell));
+            cells.resize(start + cols, Cell::default());
+        }
+        let total = cells.len() / cols;
+        let mut cursor = self.cursor();
+        cursor.row += total.saturating_sub(rows);
+        GridSnapshot {
+            cols,
+            rows: total,
+            cells,
+            cursor,
+        }
     }
 
     /// The line under the cursor, trailing-trimmed (VHS `CurrentLine`

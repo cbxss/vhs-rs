@@ -199,9 +199,15 @@ impl Redactor {
     /// The visible screen with every occurrence masked.
     pub(crate) fn screen(&self, term: &Term) -> GridSnapshot {
         let mut snap = term.snapshot();
+        self.mask(&mut snap);
+        snap
+    }
+
+    /// Masks every occurrence in `snap`.
+    pub(crate) fn mask(&self, snap: &mut GridSnapshot) {
         let mut hits = Vec::new();
         for needle in &self.0.needles {
-            find(&snap, needle, &mut hits);
+            find(snap, needle, &mut hits);
         }
         for i in hits {
             // Wide characters become two masks, one per cell.
@@ -214,7 +220,6 @@ impl Redactor {
                 }
             }
         }
-        snap
     }
 
     /// Rewrites a recording so that it only holds the masked screen.

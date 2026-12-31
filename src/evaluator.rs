@@ -12,6 +12,7 @@ use crate::command::Command;
 use crate::encode::{cast, png, txt, video};
 use crate::error::ExitKind;
 use crate::keys;
+use crate::output::shell_marks;
 use crate::parser::{is_runtime_setting, starts_commands};
 use crate::pty::ExitStatus;
 use crate::redact::Redactor;
@@ -443,7 +444,7 @@ impl Engine {
         }
 
         // ---- Spawn the session with a pinned, deterministic environment.
-        let argv = match program {
+        let mut argv = match program {
             Some(program) => {
                 // What the report and recordings call the shell.
                 settings.shell = program.join(" ");
@@ -452,6 +453,11 @@ impl Engine {
             None => shell_argv(&settings.shell),
         };
         let mut env = terminal_env(&argv);
+        if program.is_none() {
+            let (mark_args, mark_env) = shell_marks(&argv, &env);
+            argv.extend(mark_args);
+            env.extend(mark_env);
+        }
         env.extend(spawn_env);
 
         let mut session = Session::spawn(&argv, &env, cols, rows)
@@ -464,6 +470,9 @@ impl Engine {
         }
         session.set_theme(initial_theme.clone());
         session.set_redactor(settings.redactor.clone());
+        if program.is_some() {
+            session.track_all_output();
+        }
         report.set_term(cols, rows, settings.shell.clone());
 
         // One owner for artifact bookkeeping: planned golden targets,
@@ -559,6 +568,21 @@ impl Engine {
             ..
         } = self;
         let quiet = self.quiet;
+
+        if let Resolved::WaitLike {
+            scope: Scope::Output,
+            ..
+        } = res
+        {
+            let _ = session.drain();
+            if !session.marks_commands() {
+                return Err(StepFailure::runtime(format!(
+                    "{}+Output needs a shell that reports where commands start: \
+                     bash, zsh or fish with vhs-rs's own prompt settings",
+                    cmd.command_type
+                )));
+            }
+        }
 
         // The kernel accepts keystrokes for a program that is gone.
         if self.is_program
@@ -665,22 +689,23 @@ impl Engine {
                         Ok(Some(match_detail(scope, regex, Some(started.elapsed()))))
                     }
                     WaitOutcome::TimedOut => {
-                        let screen = session.screen();
                         let message = format!(
                             "timeout waiting for /{}/ to match {}; last value was: {}",
                             regex.as_str(),
                             scope.name(),
-                            match scope {
-                                Scope::Line => screen.line(screen.cursor.row),
-                                Scope::Screen => screen.text().lines().last().unwrap_or("").into(),
-                            }
+                            session
+                                .shown_text(scope)
+                                .unwrap_or_default()
+                                .lines()
+                                .last()
+                                .unwrap_or("")
                         );
                         Err(match_failure(
                             ExitKind::WaitTimeout,
                             None,
                             scope,
                             regex,
-                            &screen,
+                            session,
                             message,
                         ))
                     }
@@ -695,7 +720,7 @@ impl Engine {
                             Some("child_exited"),
                             scope,
                             regex,
-                            &session.screen(),
+                            session,
                             message,
                         ))
                     }
@@ -716,7 +741,10 @@ impl Engine {
                     // No timeout: a single immediate check.
                     None => {
                         let _ = session.drain();
-                        if regex.is_match(&scope.text(session.term())) {
+                        if session
+                            .scope_text(scope)
+                            .is_some_and(|text| regex.is_match(&text))
+                        {
                             WaitOutcome::Matched
                         } else {
                             WaitOutcome::TimedOut
@@ -747,7 +775,7 @@ impl Engine {
                         None,
                         scope,
                         regex,
-                        &session.screen(),
+                        session,
                         message,
                     ))
                 }
@@ -1275,23 +1303,37 @@ fn match_detail(scope: Scope, regex: &Regex, elapsed: Option<Duration>) -> serde
 /// `StepFailure` for a Wait timeout / Assert mismatch. `screen_text` always
 /// carries the full screen at check time (the agent's primary evidence);
 /// Line-scoped checks additionally get `line_text`, the line the regex was
-/// actually matched against.
+/// actually matched against, and Output-scoped checks `output_text`, the
+/// command's output (null when no command had started).
 fn match_failure(
     exit: ExitKind,
     reason: Option<&'static str>,
     scope: Scope,
     regex: &Regex,
-    screen: &GridSnapshot,
+    session: &mut Session,
     message: String,
 ) -> StepFailure {
     let mut detail = serde_json::json!({
         "scope": scope.name(), "regex": regex.as_str(),
-        "matched": false, "screen_text": screen.text(),
+        "matched": false, "screen_text": session.screen().text(),
     });
-    if scope == Scope::Line {
-        detail["line_text"] = screen.line(screen.cursor.row).into();
+    match scope {
+        Scope::Line => detail["line_text"] = session.shown_text(scope).into(),
+        Scope::Output => {
+            let text = session.shown_text(scope);
+            detail["output_text"] = text.as_deref().map(last_lines).into();
+        }
+        Scope::Screen => {}
     }
     StepFailure::new(exit, reason, message, Some(detail))
+}
+
+/// The end of a long output, so that a report stays readable.
+fn last_lines(text: &str) -> &str {
+    const MAX: usize = 200;
+    text.rmatch_indices('\n')
+        .nth(MAX - 1)
+        .map_or(text, |(i, _)| &text[i + 1..])
 }
 
 /// Event-driven wait: check, then await the next output chunk, re-check.
@@ -1309,7 +1351,9 @@ async fn wait_for(
     loop {
         session.drain()?;
         if (!require_fresh || !session.input_pending())
-            && regex.is_match(&scope.text(session.term()))
+            && session
+                .scope_text(scope)
+                .is_some_and(|text| regex.is_match(&text))
         {
             return Ok(WaitOutcome::Matched);
         }

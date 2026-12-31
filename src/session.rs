@@ -17,8 +17,10 @@ use std::collections::BTreeSet;
 use std::io;
 use std::time::{Duration, Instant};
 
+use crate::output::{CommandOutput, Position};
 use crate::pty::{ExitStatus, Pty};
 use crate::redact::{Painter, Redactor};
+use crate::resolve::Scope;
 use crate::respond::{self, Scanner};
 use crate::snapshot::{GridSnapshot, SessionEvent, SessionEventKind};
 use crate::term::Term;
@@ -88,6 +90,10 @@ pub struct Session {
     painter: Option<Painter>,
     exited: bool,
     input_pending: bool,
+    output: CommandOutput,
+    /// The real output, for [`Scope::Output`] checks while `events` is
+    /// redacted. Empty otherwise; never written anywhere.
+    raw: Vec<SessionEvent>,
 }
 
 impl Session {
@@ -118,6 +124,8 @@ impl Session {
             painter: None,
             exited: false,
             input_pending: false,
+            output: CommandOutput::new(),
+            raw: Vec::new(),
         })
     }
 
@@ -206,6 +214,7 @@ impl Session {
         if !bytes.is_empty() {
             self.input_pending = true;
         }
+        self.output.input(bytes);
         self.pty.write_all(bytes).await
     }
 
@@ -234,7 +243,14 @@ impl Session {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.pty.resize(cols as u16, rows as u16);
         self.term.resize(cols, rows);
-        self.push_event(SessionEventKind::Resize(cols, rows));
+        let resize = SessionEventKind::Resize(cols, rows);
+        if self.painter.is_some() {
+            self.raw.push(SessionEvent {
+                time: self.start.elapsed(),
+                kind: resize.clone(),
+            });
+        }
+        self.push_event(resize);
     }
 
     /// Records that the child exited (idempotent).
@@ -294,6 +310,44 @@ impl Session {
         &self.term
     }
 
+    /// Treats everything printed from here on as one command's output, for a
+    /// child that is the command itself. Call it right after spawning.
+    pub(crate) fn track_all_output(&mut self) {
+        self.output = CommandOutput::everything(self.term.size());
+    }
+
+    /// Whether it is known where commands start, which [`Scope::Output`]
+    /// needs: the shell reports it, or the child is the command.
+    pub fn marks_commands(&self) -> bool {
+        self.output.available()
+    }
+
+    /// The text a Wait/Assert with `scope` looks at. `None` for
+    /// [`Scope::Output`] while there is no command to look at: none has run,
+    /// or a line was just entered and hasn't started yet.
+    pub fn scope_text(&mut self, scope: Scope) -> Option<String> {
+        match scope {
+            Scope::Line => Some(self.term.current_line()),
+            Scope::Screen => Some(self.term.text()),
+            Scope::Output => self
+                .output
+                .text(log(&self.painter, &self.raw, &self.events)),
+        }
+    }
+
+    /// [`scope_text`](Self::scope_text), redacted: for reports and messages.
+    pub fn shown_text(&mut self, scope: Scope) -> Option<String> {
+        if scope == Scope::Output {
+            let log = log(&self.painter, &self.raw, &self.events);
+            return self.output.shown(log, &self.redactor);
+        }
+        let screen = self.screen();
+        Some(match scope {
+            Scope::Line => screen.line(screen.cursor.row),
+            _ => screen.text(),
+        })
+    }
+
     /// The recorded event log (replayed at encode time).
     pub fn events(&self) -> &[SessionEvent] {
         &self.events
@@ -325,6 +379,15 @@ impl Session {
             let Some(query) = self.queries.push(ch) else {
                 continue;
             };
+            let end = i + ch.len_utf8();
+            self.term.feed(&text[fed..end]);
+            fed = end;
+            let at = Position {
+                event: log(&self.painter, &self.raw, &self.events).len(),
+                byte: end,
+            };
+            self.output
+                .observe(&query, at, self.term.cursor(), self.term.size());
             if let Some((modes, on)) = respond::input_modes(&query) {
                 for mode in modes {
                     if on {
@@ -335,9 +398,6 @@ impl Session {
                 }
                 continue;
             }
-            let end = i + ch.len_utf8();
-            self.term.feed(&text[fed..end]);
-            fed = end;
             let (cursor, (cols, _)) = (self.term.cursor(), self.term.size());
             if let Some(reply) = respond::reply(&query, cursor, cols, &self.theme) {
                 // Dropped if the child's input buffer is full or it is gone.
@@ -347,7 +407,13 @@ impl Session {
         self.term.feed(&text[fed..]);
         self.input_pending = false;
         let shown = match &mut self.painter {
-            Some(painter) => painter.paint(&self.term),
+            Some(painter) => {
+                self.raw.push(SessionEvent {
+                    time: self.start.elapsed(),
+                    kind: SessionEventKind::Output(text),
+                });
+                painter.paint(&self.term)
+            }
             None => Some(text),
         };
         if let Some(shown) = shown {
@@ -361,6 +427,16 @@ impl Session {
             kind,
         });
     }
+}
+
+/// The log with the program's real output. Not a method, so that `output` can
+/// be borrowed mutably beside it.
+fn log<'a>(
+    painter: &Option<Painter>,
+    raw: &'a [SessionEvent],
+    events: &'a [SessionEvent],
+) -> &'a [SessionEvent] {
+    if painter.is_some() { raw } else { events }
 }
 
 #[cfg(test)]

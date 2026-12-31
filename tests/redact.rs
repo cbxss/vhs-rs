@@ -98,6 +98,40 @@ Screen
     }
 }
 
+/// `+Output` checks match the real output of the last command, also what has
+/// scrolled away, but report it masked.
+#[test]
+fn output_scoped_checks_are_masked() {
+    let dir = scratch("redact-output");
+    let run = |check: &str| {
+        let tape = format!(
+            "Set TypingSpeed 0ms\nSet Rows 5\nSet Columns 40\nOutput x.jsonl\n\
+             Type \"echo é {SECRET}\"\nEnter\nWait\n\
+             Type \"printf '%035d%s\\n' 0 $TOKEN; seq 9; sleep 0.1; echo end-$TOKEN\"\nEnter\nWait\n{check}\n"
+        );
+        let out = run_with_stdin(&mut redacted(&dir, &["run", "--json", "-"]), &tape);
+        assert_clean(&dir, &out);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), report)
+    };
+    let (code, report) = run(&format!(
+        "Assert+Output /^0+h.nte\\nr2-Zq9\\n1(?s:.*)\\nend-{SECRET}$/"
+    ));
+    assert_eq!(code, Some(0), "{report:#}");
+    for (check, want) in [("Assert+Output /no/", 1), ("Wait+Output@50ms /no/", 3)] {
+        let (code, report) = run(check);
+        assert_eq!(code, Some(want), "{report:#}");
+        let failed = report["commands"].as_array().unwrap().last().unwrap();
+        let text = failed["detail"]["output_text"].as_str().unwrap();
+        let zeros = "0".repeat(35);
+        let numbers = "1\n2\n3\n4\n5\n6\n7\n8\n9";
+        assert_eq!(
+            text,
+            format!("{zeros}*****\n******\n{numbers}\nend-***********")
+        );
+    }
+}
+
 #[test]
 fn exec_masks_its_arguments() {
     let dir = scratch("redact-exec");
