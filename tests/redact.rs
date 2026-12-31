@@ -165,7 +165,8 @@ fn exec_masks_its_arguments() {
 }
 
 /// Pictures can't be searched for text, so they are compared with those of a
-/// program that prints asterisks itself.
+/// program that prints asterisks itself. The cursor doesn't blink, or a slow
+/// run's last frame could be a blink that holds only the cursor.
 #[test]
 fn pictures_are_masked() {
     let dir = scratch("redact-pictures");
@@ -173,8 +174,8 @@ fn pictures_are_masked() {
     let shoot = |text: &str, out: &str| {
         std::fs::write(dir.join("text"), format!("a {text} b")).unwrap();
         let tape = format!(
-            "Output {out}.gif\nSet Shell \"sh show.sh\"\nSet WaitPattern /b$/\n\
-             Wait\nScreenshot {out}.png\n"
+            "Output {out}.gif\nSet CursorBlink false\nSet Shell \"sh show.sh\"\n\
+             Set WaitPattern /b$/\nWait\nScreenshot {out}.png\n"
         );
         let run = run_with_stdin(&mut redacted(&dir, &["run", "--quiet", "-"]), &tape);
         assert_eq!(run.status.code(), Some(0), "{run:?}");
