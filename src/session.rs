@@ -255,6 +255,20 @@ impl Session {
         self.exited
     }
 
+    /// Why the program could not be started, if it could not.
+    pub fn exec_error(&self) -> Option<io::Error> {
+        self.pty.exec_error()
+    }
+
+    /// The child's exit status, or `None` while it is still running. This can
+    /// be known before EOF, when a background process keeps the terminal open.
+    ///
+    /// # Errors
+    /// Returns an error if `waitpid` fails.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.pty.try_wait()
+    }
+
     /// Graceful teardown: drains pending output, then ends (see [`Pty::shutdown`]) and
     /// reaps the child. Records the Exit event.
     ///

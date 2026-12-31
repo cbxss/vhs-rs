@@ -98,6 +98,38 @@ Screen
     }
 }
 
+#[test]
+fn exec_masks_its_arguments() {
+    let dir = scratch("redact-exec");
+    // The flags must come before `--`.
+    let exec = |args: &[&str], code: i32| {
+        let mut cmd = vhs_rs();
+        cmd.args(["exec", "--json", "--redact-env", "TOKEN"]);
+        cmd.args([
+            "--redact",
+            "two words",
+            "-o",
+            "x.cast",
+            "--record",
+            "x.jsonl",
+        ]);
+        cmd.args(args).env("TOKEN", SECRET).current_dir(&dir);
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_clean(&dir, &out);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let script = "echo $1 $2 $3; exit 3";
+    let report = exec(&["--", "sh", "-c", script, "x", SECRET, "two", "words"], 5);
+    let argv = json!(["sh", "-c", script, "x", "***********", "***", "*****"]);
+    assert_eq!(report["process"]["argv"], argv);
+    assert_eq!(report["process"]["exit_code"], 3);
+    assert!(read(&dir, "x.failure.txt").starts_with("*********** *********\n"));
+    // A program that can't start is named in the message.
+    exec(&["--", SECRET], 4);
+    exec(&["-o", &format!("{SECRET}.nope"), "--", "true"], 2);
+}
+
 /// Pictures can't be searched for text, so they are compared with those of a
 /// program that prints asterisks itself.
 #[test]

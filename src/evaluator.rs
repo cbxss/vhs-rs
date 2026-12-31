@@ -7,15 +7,17 @@
 //! the next PTY chunk with a deadline; no polling.
 
 use crate::artifacts::ArtifactRegistry;
+use crate::cli::RunOptions;
 use crate::command::Command;
 use crate::encode::{cast, png, txt, video};
 use crate::error::ExitKind;
 use crate::keys;
 use crate::parser::{is_runtime_setting, starts_commands};
+use crate::pty::ExitStatus;
 use crate::redact::Redactor;
 use crate::render::{MarginFill, RenderOptions, Renderer};
 use crate::replay::{self, ReplaySpec};
-use crate::report::{ArtifactKind, CommandStatus, ReportBuilder};
+use crate::report::{ArtifactKind, CommandStatus, ProcessOutcome, ReportBuilder};
 use crate::resolve::{Resolved, Scope, resolve_commands};
 use crate::respond::MOUSE_MODES;
 use crate::session::Session;
@@ -122,18 +124,16 @@ enum RunOutcome {
     Interrupted(&'static str),
 }
 
-/// Entry point called by the CLI after parse+validate succeeded. `timeout`
-/// is the whole-run wall-clock budget (`--timeout`); `record` is the
-/// `--record` timeline path (in addition to any `Output x.jsonl` targets).
+/// Entry point called by the CLI after parse+validate succeeded.
+/// With `program`, that argv runs in the terminal instead of a shell, and the
+/// run lasts until it exits.
 /// On SIGINT/SIGTERM the report is still finalized and printed before
 /// exiting.
 pub fn run(
     tape_name: &str,
     commands: &[Command],
-    json: bool,
-    quiet: bool,
-    timeout: Option<Duration>,
-    record: Option<&str>,
+    options: &RunOptions,
+    program: Option<&[String]>,
     redactor: &Redactor,
 ) -> i32 {
     let rt = match runtime() {
@@ -144,16 +144,17 @@ pub fn run(
     let mut report = ReportBuilder::new(tape_name);
     report.set_redactor(redactor.clone());
     let settings = Settings::new(redactor.clone());
+    let &RunOptions { json, quiet, .. } = options;
     let outcome = rt.block_on(async {
-        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+        let deadline = options.timeout.map(|t| tokio::time::Instant::now() + t);
         let fut = run_inner(
             tape_name,
             commands,
             settings,
             &mut report,
-            quiet,
+            options,
             deadline,
-            record,
+            program,
         );
         let (Ok(mut sigterm), Ok(mut sigint)) = (
             signal(SignalKind::terminate()),
@@ -211,9 +212,9 @@ async fn run_inner(
     commands: &[Command],
     mut settings: Settings,
     report: &mut ReportBuilder,
-    quiet: bool,
+    options: &RunOptions,
     deadline: Option<tokio::time::Instant>,
-    record: Option<&str>,
+    program: Option<&[String]>,
 ) -> ExitKind {
     // ---- Typed resolution side table: everything the parser already
     // validated (durations, counts, Wait/Assert scopes and regexes) lifted
@@ -237,6 +238,14 @@ async fn run_inner(
             // (idempotently) and owns the one user-facing warning per line.
             // The shell and its environment count wherever they appear, as in
             // VHS.
+            TokenType::Set if cmd.options == "Shell" && program.is_some() => {
+                report.set_failure(
+                    None,
+                    ExitKind::Runtime.reason(),
+                    "Set Shell cannot be used with exec, which runs a program without a shell",
+                );
+                return ExitKind::Runtime;
+            }
             TokenType::Set if !started || cmd.options == "Shell" => {
                 apply_setting(&mut settings, cmd, true);
             }
@@ -263,9 +272,10 @@ async fn run_inner(
         tape_name,
         settings,
         spawn_env,
+        program,
         outputs: &outputs,
-        record,
-        quiet,
+        record: options.record.as_deref(),
+        quiet: options.quiet,
     };
     let mut engine = match Engine::spawn(spec, report) {
         Ok(engine) => engine,
@@ -275,14 +285,18 @@ async fn run_inner(
         }
     };
 
-    let initial_wait = with_deadline(deadline, engine.initial_prompt_wait())
-        .await
-        .unwrap_or_else(|| {
-            Err(StepFailure::runtime_reason(
-                "run_timeout",
-                "--timeout exceeded while waiting for the initial prompt",
-            ))
-        });
+    let initial_wait = if program.is_some() {
+        Ok(()) // Not a shell: there is no prompt to wait for.
+    } else {
+        with_deadline(deadline, engine.initial_prompt_wait())
+            .await
+            .unwrap_or_else(|| {
+                Err(StepFailure::runtime_reason(
+                    "run_timeout",
+                    "--timeout exceeded while waiting for the initial prompt",
+                ))
+            })
+    };
     if let Err(fail) = initial_wait {
         let reason = fail.reason.unwrap_or_else(|| fail.exit.reason());
         report.set_failure(None, reason, fail.message);
@@ -333,6 +347,22 @@ async fn run_inner(
         commands_started |= starts_commands(cmd);
     }
 
+    if exit == ExitKind::Success
+        && program.is_some()
+        && let Err(fail) = with_deadline(deadline, engine.wait_program())
+            .await
+            .unwrap_or_else(|| {
+                Err(StepFailure::runtime_reason(
+                    "run_timeout",
+                    "--timeout exceeded while waiting for the command to exit",
+                ))
+            })
+    {
+        let reason = fail.reason.unwrap_or_else(|| fail.exit.reason());
+        report.set_failure(None, reason, fail.message);
+        exit = fail.exit;
+    }
+
     if exit != ExitKind::Success {
         engine.write_forensics();
     }
@@ -352,6 +382,8 @@ pub(crate) struct Engine {
     /// Theme at spawn time (GIF replays start here).
     initial_theme: Theme,
     argv: Vec<String>,
+    /// Whether `argv` is a program given to `exec` rather than a shell.
+    is_program: bool,
     cols: usize,
     rows: usize,
     clipboard: String,
@@ -366,6 +398,8 @@ pub(crate) struct EngineSpec<'a> {
     pub(crate) tape_name: &'a str,
     pub(crate) settings: Settings,
     pub(crate) spawn_env: Vec<(String, String)>,
+    /// Argv to run instead of a shell.
+    pub(crate) program: Option<&'a [String]>,
     pub(crate) outputs: &'a [(String, String)],
     pub(crate) record: Option<&'a str>,
     pub(crate) quiet: bool,
@@ -379,8 +413,9 @@ impl Engine {
     pub(crate) fn spawn(spec: EngineSpec<'_>, report: &mut ReportBuilder) -> Result<Self, String> {
         let EngineSpec {
             tape_name,
-            settings,
+            mut settings,
             spawn_env,
+            program,
             outputs,
             record,
             quiet,
@@ -408,12 +443,25 @@ impl Engine {
         }
 
         // ---- Spawn the session with a pinned, deterministic environment.
-        let argv = shell_argv(&settings.shell);
+        let argv = match program {
+            Some(program) => {
+                // What the report and recordings call the shell.
+                settings.shell = program.join(" ");
+                program.to_vec()
+            }
+            None => shell_argv(&settings.shell),
+        };
         let mut env = terminal_env(&argv);
         env.extend(spawn_env);
 
         let mut session = Session::spawn(&argv, &env, cols, rows)
             .map_err(|e| format!("failed to spawn {argv:?}: {e}"))?;
+        if program.is_some() {
+            if let Some(e) = session.exec_error() {
+                return Err(format!("failed to run {:?}: {e}", argv[0]));
+            }
+            report.set_process(argv.clone(), ProcessOutcome::Unfinished);
+        }
         session.set_theme(initial_theme.clone());
         session.set_redactor(settings.redactor.clone());
         report.set_term(cols, rows, settings.shell.clone());
@@ -445,6 +493,7 @@ impl Engine {
             renderer,
             initial_theme,
             argv,
+            is_program: program.is_some(),
             cols,
             rows,
             clipboard: String::new(),
@@ -510,6 +559,20 @@ impl Engine {
             ..
         } = self;
         let quiet = self.quiet;
+
+        // The kernel accepts keystrokes for a program that is gone.
+        if self.is_program
+            && (matches!(res, Resolved::TypeText { .. } | Resolved::Keypress { .. })
+                || matches!(cmd.command_type, Ctrl | Alt | Shift | Paste))
+        {
+            session.drain().map_err(io_fail)?;
+            if session.exited() {
+                return Err(StepFailure::runtime_reason(
+                    "child_exited",
+                    format!("the command exited before {cmd} on line {}", cmd.token.line),
+                ));
+            }
+        }
 
         match (cmd.command_type, res) {
             // Handled in the pre-pass.
@@ -782,6 +845,41 @@ impl Engine {
             ))),
         }
     }
+
+    /// Waits for the program given to `exec` to exit, with no limit of its
+    /// own. Fails if it returned non-zero or was killed.
+    async fn wait_program(&mut self) -> Result<(), StepFailure> {
+        let status = loop {
+            if let Some(status) = self.session.try_wait().map_err(io_fail)? {
+                break status;
+            }
+            if self.session.exited() {
+                // The terminal closes slightly before the status is available.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            } else {
+                // Bounded, because a background process can keep the terminal
+                // open and silent after the program itself has exited.
+                self.session
+                    .wait_change(Duration::from_millis(50))
+                    .await
+                    .map_err(io_fail)?;
+                self.recorder.sync_events(&self.session);
+            }
+        };
+        // Its last output may still be on the way.
+        self.settle_output().await;
+        self.record_golden_frame().await;
+        if status == ExitStatus::Exited(0) {
+            return Ok(());
+        }
+        Err(StepFailure::new(
+            ExitKind::CommandFailed,
+            None,
+            format!("{} {status}", self.argv[0]),
+            None,
+        ))
+    }
+
     /// Streams the just-finished command (events, theme changes, boundary
     /// marker) to the timeline recorders, when any are active.
     pub(crate) fn record_marker(
@@ -873,6 +971,19 @@ impl Engine {
     ) {
         // ---- Teardown before encoding (frees the child; events are all
         // captured).
+        if self.is_program {
+            // Ask before the teardown signals it. After EOF the status can
+            // take a moment to arrive.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut status = self.session.try_wait();
+            while self.session.exited() && matches!(status, Ok(None)) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                status = self.session.try_wait();
+            }
+            if let Ok(Some(status)) = status {
+                report.set_process(self.argv.clone(), status.into());
+            }
+        }
         let _ = self.session.shutdown().await;
         // The shutdown drain + Exit event are the timeline's final lines.
         self.recorder.sync_events(&self.session);

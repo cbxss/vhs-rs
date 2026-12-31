@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- **Known strings can be masked in everything vhs-rs writes**: `--redact-env NAME` and `--redact TEXT` on `run`, `record`, `render`, `repl` and `mcp`, the `VHS_RS_REDACT` environment variable, and `redact` in the TypeScript SDK. They cover GIFs, videos, screenshots, text, recordings, reports and error messages. See [Redaction](docs/REFERENCE.md#redaction).
+- **Known strings can be masked in everything vhs-rs writes**: `--redact-env NAME` and `--redact TEXT` on `run`, `exec`, `record`, `render`, `repl` and `mcp`, the `VHS_RS_REDACT` environment variable, and `redact` in the TypeScript SDK. They cover GIFs, videos, screenshots, text, recordings, reports and error messages. See [Redaction](docs/REFERENCE.md#redaction).
+- `vhs-rs exec -- program args` runs one program in the terminal and reports its exit code or signal as `process` in the JSON report. A failing program gives the new exit code 5, `command_failed`.
 - `Wait` and `Assert` patterns ending in a backslash are reported as errors. They crashed `check` and `repl`, or swallowed the next line.
 - GIFs and videos show the current screen as soon as `Show` runs. Work done while hidden stayed missing until the program printed again.
 - The pause at the end of a tape is kept in GIFs when the cursor doesn't blink, when a program hides it, and when the pause is longer than 30 seconds.

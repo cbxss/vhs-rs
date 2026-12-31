@@ -162,6 +162,20 @@ impl Redactor {
             .collect()
     }
 
+    /// Masks a command line, including strings that span several arguments.
+    pub(crate) fn words(&self, words: &[String]) -> Vec<String> {
+        let line = self.text(&words.join(" "));
+        let mut chars = line.chars();
+        words
+            .iter()
+            .map(|word| {
+                let masked = chars.by_ref().take(word.chars().count()).collect();
+                chars.next(); // the space
+                masked
+            })
+            .collect()
+    }
+
     /// Masks the strings in a JSON response, apart from the fields whose
     /// values are fixed words that clients switch on.
     pub(crate) fn json(&self, value: &mut Value) {
@@ -521,6 +535,8 @@ mod tests {
         assert_eq!(r.text("x a.b  c y"), "x ****** y");
         assert_eq!(r.text(r"Assert /a\.b c/"), "Assert /******/");
         assert_eq!(r.text(r#"["say \"hi\""]"#), r#"["**********"]"#);
+        let argv = ["x", "a.b", "c", "", "é"].map(String::from);
+        assert_eq!(r.words(&argv), ["x", "***", "*", "", "é"]);
         assert_eq!(redactor(&["abc", "cde"]).text("abcde"), "*****");
         let mut v = serde_json::json!({"status": "ok", "detail": ["ok"]});
         redactor(&["ok"]).json(&mut v);

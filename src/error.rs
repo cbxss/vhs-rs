@@ -2,7 +2,7 @@
 //!
 //! Exit codes are part of vhs_rs's agent contract:
 //! 0 success · 1 assert failure · 2 parse/validation error · 3 wait timeout ·
-//! 4 runtime/IO error.
+//! 4 runtime/IO error · 5 the command given to `exec` failed.
 
 use crate::token::Token;
 use std::fmt::Write as _;
@@ -15,6 +15,7 @@ pub enum ExitKind {
     Parse = 2,
     WaitTimeout = 3,
     Runtime = 4,
+    CommandFailed = 5,
 }
 
 impl ExitKind {
@@ -27,6 +28,7 @@ impl ExitKind {
             Self::Parse => "parse_error",
             Self::WaitTimeout => "wait_timeout",
             Self::Runtime => "runtime_error",
+            Self::CommandFailed => "command_failed",
         }
     }
 }

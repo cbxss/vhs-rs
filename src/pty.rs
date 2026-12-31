@@ -27,11 +27,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
 
 use nix::errno::Errno;
-use nix::fcntl::{self, FcntlArg, OFlag};
+use nix::fcntl::{self, FcntlArg, FdFlag, OFlag};
 use nix::libc;
 use nix::pty::{self, ForkptyResult, Winsize};
 use nix::sys::signal::{self, SigHandler, Signal};
-use nix::sys::wait::{self, WaitPidFlag, WaitStatus};
 use nix::unistd::{self, Pid};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
@@ -46,14 +45,43 @@ pub enum ExitStatus {
 }
 
 impl ExitStatus {
-    /// `None` while the child is still running.
-    fn from_wait(status: WaitStatus) -> Option<Self> {
-        match status {
-            WaitStatus::Exited(_, code) => Some(Self::Exited(code)),
-            WaitStatus::Signaled(_, sig, _) => Some(Self::Signaled(sig as i32)),
-            _ => None,
+    /// The signal's name, e.g. `SIGKILL`. `None` for a normal exit and for
+    /// signals without a name (Linux real-time signals).
+    pub fn signal_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Exited(_) => None,
+            Self::Signaled(n) => Signal::try_from(*n).ok().map(Signal::as_str),
         }
     }
+}
+
+impl std::fmt::Display for ExitStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exited(code) => write!(f, "exited with code {code}"),
+            Self::Signaled(n) => match self.signal_name() {
+                Some(name) => write!(f, "was killed by {name}"),
+                None => write!(f, "was killed by signal {n}"),
+            },
+        }
+    }
+}
+
+/// `waitpid`, returning `None` while the child is still running. Not nix's
+/// wrapper: that fails on real-time signals after the child is already reaped,
+/// which would lose the status.
+fn waitpid(child: Pid, flags: libc::c_int) -> io::Result<Option<ExitStatus>> {
+    let mut status = 0;
+    let pid = Errno::result(unsafe { libc::waitpid(child.as_raw(), &mut status, flags) })?;
+    Ok(if pid == 0 {
+        None
+    } else if libc::WIFEXITED(status) {
+        Some(ExitStatus::Exited(libc::WEXITSTATUS(status)))
+    } else if libc::WIFSIGNALED(status) {
+        Some(ExitStatus::Signaled(libc::WTERMSIG(status)))
+    } else {
+        None
+    })
 }
 
 /// A spawned child process attached to a pseudo-terminal.
@@ -64,6 +92,8 @@ pub struct Pty {
     /// Cached wait status once the child has been reaped (waitpid can only
     /// succeed once per child).
     status: Option<ExitStatus>,
+    /// Why the program could not be started, if it could not.
+    exec_error: Option<Errno>,
 }
 
 impl Pty {
@@ -99,20 +129,34 @@ impl Pty {
             ws_ypixel: 0,
         };
 
+        let (exec_result, exec_failed) = unistd::pipe()?;
+        for fd in [&exec_result, &exec_failed] {
+            fcntl::fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        }
+
         match unsafe { pty::forkpty(Some(&ws), None) }.map_err(io::Error::from)? {
             ForkptyResult::Parent { child, master } => {
                 set_nonblocking(&master)?;
                 let master = AsyncFd::new(master)?;
+                drop(exec_failed);
 
                 Ok(Self {
                     child,
                     master: Some(master),
                     status: None,
+                    exec_error: read_exec_error(&exec_result),
                 })
             }
 
-            ForkptyResult::Child => image.exec(),
+            ForkptyResult::Child => image.exec(&exec_failed),
         }
+    }
+
+    /// Why the program could not be started (not found, not executable, ...).
+    /// The child then exits with 127, which on its own looks the same as a
+    /// program that ran and returned 127.
+    pub fn exec_error(&self) -> Option<io::Error> {
+        self.exec_error.map(io::Error::from)
     }
 
     /// Reads available output from the child. `Ok(0)` means EOF (the child
@@ -212,14 +256,8 @@ impl Pty {
             return Ok(self.status);
         }
 
-        match wait::waitpid(self.child, Some(WaitPidFlag::WNOHANG)) {
-            // Stopped or continued: still our child.
-            Ok(status) => {
-                self.status = ExitStatus::from_wait(status);
-                Ok(self.status)
-            }
-            Err(e) => Err(e.into()),
-        }
+        self.status = waitpid(self.child, libc::WNOHANG)?;
+        Ok(self.status)
     }
 
     /// Graceful teardown: hang up the terminal job and shell, poll for up to
@@ -257,9 +295,9 @@ impl Pty {
         self.master.take();
 
         // Anything unexpected counts as SIGKILL so Drop won't retry.
-        let status = wait::waitpid(self.child, None).ok();
-        self.status = status
-            .and_then(ExitStatus::from_wait)
+        self.status = waitpid(self.child, 0)
+            .ok()
+            .flatten()
             .or(Some(ExitStatus::Signaled(Signal::SIGKILL as i32)));
 
         Ok(self.status)
@@ -317,7 +355,7 @@ impl Drop for Pty {
             self.kill_terminal_group(Signal::SIGKILL);
             let _ = signal::kill(self.child, Signal::SIGKILL);
             self.master.take();
-            let _ = wait::waitpid(self.child, None);
+            let _ = waitpid(self.child, 0);
         }
     }
 }
@@ -405,10 +443,11 @@ impl ExecImage {
 
     /// Child-side after fork: restore default SIGPIPE, exec the first
     /// candidate that works. Never returns; exits 127 if all fail (shell
-    /// convention). Only async-signal-safe calls — no allocation, no env
-    /// access.
-    fn exec(&self) -> ! {
+    /// convention) after writing the errno to `failed`. Only
+    /// async-signal-safe calls — no allocation, no env access.
+    fn exec(&self, failed: &OwnedFd) -> ! {
         let _ = unsafe { signal::signal(Signal::SIGPIPE, SigHandler::SigDfl) };
+        let mut error = Errno::ENOENT;
 
         for path in &self.candidates {
             // Only returns on failure; try the next PATH candidate.
@@ -419,9 +458,28 @@ impl ExecImage {
                     self.envp_ptrs.as_ptr(),
                 )
             };
+            // "Found but unusable" says more than "not in this directory".
+            let errno = Errno::last();
+            if !matches!(errno, Errno::ENOENT | Errno::ENOTDIR) {
+                error = errno;
+            }
         }
 
+        let _ = unistd::write(failed, &(error as i32).to_ne_bytes());
         unsafe { libc::_exit(127) }
+    }
+}
+
+/// Blocks until the child has exec'd (the close-on-exec pipe closes) or has
+/// reported why it could not.
+fn read_exec_error(pipe: &OwnedFd) -> Option<Errno> {
+    let mut buf = [0u8; 4];
+    loop {
+        match unistd::read(pipe, &mut buf) {
+            Ok(4) => return Some(Errno::from_raw(i32::from_ne_bytes(buf))),
+            Err(Errno::EINTR) => {}
+            _ => return None,
+        }
     }
 }
 
@@ -445,6 +503,7 @@ fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::sys::wait::{self, WaitPidFlag};
 
     fn cmd(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
@@ -605,6 +664,10 @@ mod tests {
     async fn missing_binary_exits_127() {
         let mut pty = Pty::spawn(&cmd(&["definitely-not-a-binary-vhs-rs"]), &[], (80, 24)).unwrap();
 
+        assert_eq!(
+            pty.exec_error().map(|e| e.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
         read_to_eof(&pty).await;
         let status = pty.shutdown().await.unwrap();
         assert_eq!(status, Some(ExitStatus::Exited(127)));
