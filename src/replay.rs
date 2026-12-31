@@ -140,15 +140,20 @@ fn replay<S: FrameSink>(
     // The grid changed since the last pushed frame. Output from inside a
     // hidden span stays pending until the Show that ends it.
     let mut stale = false;
-    for ev in events {
+    for (i, ev) in events.iter().enumerate() {
         while theme_idx < spec.theme_timeline.len() && spec.theme_timeline[theme_idx].0 <= ev.time {
             renderer.set_theme(spec.theme_timeline[theme_idx].1.clone());
             theme_idx += 1;
         }
         end_time = end_time.max(ev.time);
+        // Skip a frame that the next output replaces before it is shown. A
+        // program that prints nonstop makes thousands of those per second.
+        let replaced = events.get(i + 1).is_some_and(|next| {
+            matches!(next.kind, SessionEventKind::Output(_)) && enc.replaces_previous(next.time)
+        });
         match &ev.kind {
             SessionEventKind::Output(s) => {
-                if visible && blink {
+                if visible && blink && !replaced {
                     synth(renderer, &mut enc, last_time, &last_snap, ev.time)?;
                 }
                 term.feed(s);
@@ -173,7 +178,7 @@ fn replay<S: FrameSink>(
                 break;
             }
         }
-        if visible && stale {
+        if visible && stale && !replaced {
             term.snapshot_into(&mut scratch);
             let cursor_on = !blink || blink_phase_on(ev.time, BLINK_HALF_PERIOD);
             let canvas = renderer.render_frame(&scratch, cursor_on);
@@ -377,6 +382,59 @@ mod tests {
 
     /// The pause after the last output counts whether or not the cursor
     /// blinks through it.
+    /// Counts frames; each one replaces the last within 20ms of a new one.
+    struct Counter<'a> {
+        shown_at: Option<Duration>,
+        pushed: &'a mut usize,
+    }
+
+    impl FrameSink for Counter<'_> {
+        fn replaces_previous(&self, timestamp: Duration) -> bool {
+            self.shown_at.is_some_and(|t| timestamp < t + ms(20))
+        }
+
+        fn push_frame(&mut self, timestamp: Duration, _: &[u8]) -> std::io::Result<()> {
+            *self.pushed += 1;
+            if !self.replaces_previous(timestamp) {
+                self.shown_at = Some(timestamp);
+            }
+            Ok(())
+        }
+
+        fn finish(self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn output_faster_than_the_frame_rate_is_not_all_rendered() {
+        // One second of output, ten events per millisecond.
+        let events: Vec<_> = (0..10_000)
+            .map(|i| at(i / 10, SessionEventKind::Output(format!("{i}\r\n"))))
+            .collect();
+        let spec = ReplaySpec {
+            max_fps: 50.0,
+            playback_speed: 1.0,
+            loop_offset: None,
+            cursor_blink: true,
+            initial_theme: theme::default_theme(),
+            theme_timeline: Vec::new(),
+        };
+        let render = RenderOptions {
+            width: 200,
+            height: 100,
+            ..RenderOptions::default()
+        };
+        let mut renderer = Renderer::new(render, theme::default_theme());
+        let mut pushed = 0;
+        let sink = Counter {
+            shown_at: None,
+            pushed: &mut pushed,
+        };
+        replay(sink, &spec, &mut renderer, &events, (16, 5)).unwrap();
+        assert!((50..=110).contains(&pushed), "rendered {pushed} frames");
+    }
+
     #[test]
     fn trailing_pause_is_kept() {
         for (name, blink, output, end) in [

@@ -47,6 +47,10 @@ pub mod render {
 pub mod encode {
     /// Receives rendered frames with their session timestamps.
     pub trait FrameSink {
+        /// Whether a frame pushed at `timestamp` would replace the previous one
+        /// before it was ever shown, so that rendering both is wasted work.
+        fn replaces_previous(&self, timestamp: std::time::Duration) -> bool;
+
         /// Shows `rgba` from `timestamp` until the next frame.
         ///
         /// # Errors

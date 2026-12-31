@@ -360,6 +360,12 @@ fn crop(buf: &[u8], full_width: usize, bpp: usize, rect: (usize, usize, usize, u
 }
 
 impl super::FrameSink for GifEncoder {
+    fn replaces_previous(&self, timestamp: Duration) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| timestamp < pending.timestamp + self.min_interval())
+    }
+
     fn push_frame(&mut self, timestamp: Duration, rgba: &[u8]) -> io::Result<()> {
         Self::push_frame(self, timestamp, rgba)
     }
@@ -428,6 +434,7 @@ impl GifEncoder {
         }
 
         self.last = self.last.max(timestamp);
+        let min_interval = self.min_interval();
         if let Some(pending) = self.pending.as_mut() {
             // Identical consecutive frame: drop entirely. Its time folds into
             // the pending delay because the pending timestamp is unchanged and
@@ -438,7 +445,6 @@ impl GifEncoder {
             }
 
             // Faster than the fps cap: replace pending pixels, keep timestamp.
-            let min_interval = Duration::from_secs_f64(1.0 / self.opts.max_fps);
             if timestamp < pending.timestamp + min_interval {
                 pending.rgba.clear();
                 pending.rgba.extend_from_slice(rgba);
@@ -459,6 +465,10 @@ impl GifEncoder {
         });
 
         Ok(())
+    }
+
+    fn min_interval(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.opts.max_fps)
     }
 
     /// Shows the pending frame until the last pushed timestamp plus

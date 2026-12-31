@@ -7,7 +7,7 @@
 //!
 //! - [`Session::drain`] — synchronously consume everything currently
 //!   buffered in the PTY without blocking (nonblocking reads until
-//!   `WouldBlock`).
+//!   `WouldBlock`, or [`DRAIN_LIMIT`] if the child never stops printing).
 //! - [`Session::wait_change`] — await the next output chunk (or child EOF)
 //!   with a deadline; this powers event-driven `Wait` with zero polling.
 //!
@@ -72,6 +72,11 @@ impl Utf8Decoder {
 }
 
 const READ_BUF_SIZE: usize = 64 * 1024;
+
+/// The most one [`Session::drain`] reads. A child that prints nonstop refills
+/// the PTY as fast as it is read, so "until empty" might never come. This is
+/// more than a PTY holds, so everything printed before the call is still read.
+const DRAIN_LIMIT: usize = 128 * 1024;
 
 /// A running child on a PTY, mirrored into an offscreen terminal, with a
 /// timestamped event log for later replay (GIF frames, `.cast` output).
@@ -143,7 +148,8 @@ impl Session {
         self.redactor = redactor;
     }
 
-    /// Consumes everything currently readable from the PTY without blocking.
+    /// Consumes everything currently readable from the PTY without blocking,
+    /// up to [`DRAIN_LIMIT`].
     /// Returns `true` if any state changed (output fed or EOF observed).
     ///
     /// # Errors
@@ -152,8 +158,9 @@ impl Session {
     pub fn drain(&mut self) -> io::Result<bool> {
         let mut buf = [0u8; READ_BUF_SIZE];
         let mut changed = false;
+        let mut total = 0;
 
-        while !self.exited {
+        while !self.exited && total < DRAIN_LIMIT {
             match self.pty.try_read(&mut buf) {
                 Ok(0) => {
                     self.note_exit();
@@ -162,6 +169,7 @@ impl Session {
                 }
                 Ok(n) => {
                     self.ingest(&buf[..n]);
+                    total += n;
                     changed = true;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -185,6 +193,10 @@ impl Session {
         if self.exited {
             return Ok(false);
         }
+
+        // With output always ready, a loop over this would never return to the
+        // runtime, and neither `--timeout` nor a signal could end the run.
+        tokio::task::yield_now().await;
 
         let mut buf = [0u8; READ_BUF_SIZE];
 
@@ -211,6 +223,7 @@ impl Session {
         // At zero typing speed the evaluator may otherwise observe an old
         // prompt immediately after sending Enter and declare the command done.
         self.drain()?;
+        tokio::task::yield_now().await; // as in `wait_change`
         if !bytes.is_empty() {
             self.input_pending = true;
         }
@@ -520,6 +533,38 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.kind, SessionEventKind::Exit))
         );
+    }
+
+    /// Bytes logged as output so far.
+    fn output_len(session: &Session) -> usize {
+        let len = |e: &SessionEvent| match &e.kind {
+            SessionEventKind::Output(s) => s.len(),
+            _ => 0,
+        };
+        session.events().iter().map(len).sum()
+    }
+
+    #[tokio::test]
+    async fn drain_returns_while_the_child_keeps_printing() {
+        let mut session = Session::spawn(&cmd(&["yes"]), &[], 80, 24).unwrap();
+        // Let the child fill the PTY, so one drain starts with all it can hold.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(session.drain().unwrap());
+        assert!(output_len(&session) < DRAIN_LIMIT + READ_BUF_SIZE);
+    }
+
+    #[tokio::test]
+    async fn drain_limit_is_more_than_a_pty_holds() {
+        let mut session = Session::spawn(&cmd(&["yes"]), &[], 80, 24).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Stopped, so whatever is read was already waiting.
+        let pid = nix::unistd::Pid::from_raw(session.pty.pid());
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGSTOP).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(session.drain().unwrap());
+        assert!(!session.drain().unwrap(), "one drain left output behind");
+        assert!(output_len(&session) < DRAIN_LIMIT);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGCONT).unwrap();
     }
 
     #[tokio::test]

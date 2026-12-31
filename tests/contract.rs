@@ -217,6 +217,30 @@ fn run_timeout_fails_cleanly_with_forensics() {
     assert!(dir.join("stdin.failure.png").is_file());
 }
 
+/// A program that never stops printing must not hold up `--timeout`, a
+/// command's own limit, or typing.
+#[test]
+fn nonstop_output_does_not_overrun_timeouts() {
+    let dir = scratch("nonstop");
+    let typing = format!("Set TypingSpeed 0ms\nType \"{}\"\n", "x".repeat(20_000));
+    let cases = [
+        ("Sleep 60s\n", "1s", "run_timeout"),
+        ("Wait+Screen /never/\n", "1s", "run_timeout"),
+        (typing.as_str(), "1s", "run_timeout"),
+        ("Wait+Screen@1s /never/\n", "60s", "wait_timeout"),
+    ];
+    for (after, timeout, reason) in cases {
+        let started = std::time::Instant::now();
+        let tape = format!("Type \"yes\"\nEnter\n{after}");
+        let out = run_json_in(&dir, &tape, &["--timeout", timeout]);
+        let took = started.elapsed();
+        let r = report(&out);
+        assert_report_invariants(&r, &out);
+        assert_eq!(r["failure"]["reason"], reason, "{r}");
+        assert!(took.as_secs() < 10, "{reason} after {took:?}");
+    }
+}
+
 #[test]
 fn sigterm_still_emits_a_report() {
     let dir = scratch("sigterm");
