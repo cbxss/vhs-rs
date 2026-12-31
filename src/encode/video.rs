@@ -108,12 +108,17 @@ impl FixedRate {
         }
     }
 
+    /// The output tick at session time `time`.
+    fn tick_at(&self, time: Duration) -> u64 {
+        let origin = self.origin.unwrap_or_default();
+        let secs = time.saturating_sub(origin).as_secs_f64() / self.playback_speed;
+        // The epsilon keeps exact multiples of the tick from rounding down.
+        (secs * self.fps + 1e-6).floor() as u64
+    }
+
     /// Holds the pending frame until output time `until`.
     fn advance(&mut self, until: Duration) -> io::Result<()> {
-        let origin = self.origin.unwrap_or_default();
-        let secs = until.saturating_sub(origin).as_secs_f64() / self.playback_speed;
-        // The epsilon keeps exact multiples of the tick from rounding down.
-        let target = (secs * self.fps + 1e-6).floor() as u64;
+        let target = self.tick_at(until);
         if target > self.ticks {
             self.out.write(&self.pending, target - self.ticks)?;
             self.ticks = target;
@@ -123,6 +128,10 @@ impl FixedRate {
 }
 
 impl FrameSink for FixedRate {
+    fn replaces_previous(&self, timestamp: Duration) -> bool {
+        self.origin.is_some() && self.tick_at(timestamp) <= self.ticks
+    }
+
     fn push_frame(&mut self, timestamp: Duration, rgba: &[u8]) -> io::Result<()> {
         if self.origin.is_none() {
             self.origin = Some(timestamp);

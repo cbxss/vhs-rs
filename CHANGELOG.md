@@ -6,6 +6,7 @@
 - `Assert+Output` and `Wait+Output` match only what the most recent command printed. The echoed command and earlier output can't satisfy them. Also `scope: "output"` in the TypeScript SDK, JSON protocol and MCP tools.
 - `Wait` and `Assert` patterns ending in a backslash are reported as errors. They crashed `check` and `repl`, or swallowed the next line.
 - `--timeout`, `Wait` and `Sleep` end on time while a program prints nonstop. A 3-second `--timeout` could take minutes.
+- GIFs and videos of fast output encode several times faster. Frames that would be replaced before being shown are no longer drawn.
 - GIFs and videos show the current screen as soon as `Show` runs. Work done while hidden stayed missing until the program printed again.
 - The pause at the end of a tape is kept in GIFs when the cursor doesn't blink, when a program hides it, and when the pause is longer than 30 seconds.
 - `install.sh` stops when it can't download the checksum. It used to install without checking.
