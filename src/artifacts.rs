@@ -8,6 +8,7 @@
 //! drains into the report, which stays the single external view of the
 //! artifact list.
 
+use crate::redact::Redactor;
 use crate::report::{Artifact, ArtifactKind, ReportBuilder};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ pub struct ArtifactRegistry {
     /// Every artifact written, in write order.
     records: Vec<Artifact>,
     quiet: bool,
+    /// For warnings; the report masks its own paths.
+    pub(crate) redactor: Redactor,
 }
 
 impl ArtifactRegistry {
@@ -53,6 +56,7 @@ impl ArtifactRegistry {
             forensics_stem,
             records: Vec::new(),
             quiet,
+            redactor: Redactor::default(),
         }
     }
 
@@ -80,7 +84,10 @@ impl ArtifactRegistry {
         let path = path.into();
         let collides = self.records.iter().filter(|a| a.path == path).count() == 1;
         if collides && !self.quiet {
-            eprintln!("vhs-rs: warning: multiple artifacts wrote to {path}; the last write wins");
+            eprintln!(
+                "vhs-rs: warning: multiple artifacts wrote to {}; the last write wins",
+                self.redactor.text(&path)
+            );
         }
         self.records.push(Artifact {
             path,

@@ -8,6 +8,7 @@
 //! progress bars and full-screen programs read as they do on screen while
 //! the echoed command and earlier output are absent.
 
+use crate::redact::Redactor;
 use crate::respond::Query;
 use crate::snapshot::{Cursor, SessionEvent, SessionEventKind};
 use crate::term::Term;
@@ -200,6 +201,21 @@ impl CommandOutput {
     /// The most recent command's output, without blank lines around it.
     /// `None` if no command has started since the last line was entered.
     pub(crate) fn text(&mut self, events: &[SessionEvent]) -> Option<String> {
+        let term = self.replay(events)?;
+        Some(term.all_text().trim_matches('\n').to_string())
+    }
+
+    /// [`text`](Self::text), redacted.
+    pub(crate) fn shown(&mut self, events: &[SessionEvent], redactor: &Redactor) -> Option<String> {
+        if redactor.is_empty() {
+            return self.text(events);
+        }
+        let mut lines = self.replay(events)?.all_lines();
+        redactor.mask(&mut lines);
+        Some(lines.text().trim_matches('\n').to_string())
+    }
+
+    fn replay(&mut self, events: &[SessionEvent]) -> Option<&Term> {
         if self.submitted {
             return None;
         }
@@ -234,7 +250,7 @@ impl CommandOutput {
             }
         }
         *fed = end;
-        Some(term.all_text().trim_matches('\n').to_string())
+        Some(term)
     }
 }
 

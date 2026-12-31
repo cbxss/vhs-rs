@@ -13,7 +13,9 @@ use clap::{Args, Parser, Subcommand};
 use crate::cmd_render::RenderRequest;
 use crate::command::Command;
 use crate::error::{ExitKind, ParseError, errors_json, render_parse_errors};
+use crate::evaluator;
 use crate::record::RecordRequest;
+use crate::redact::{RedactArgs, Redactor};
 use crate::repl::ReplRequest;
 use crate::report::ReportBuilder;
 
@@ -73,7 +75,7 @@ enum Cmd {
 
     /// Serve a live terminal to AI agents over the Model Context Protocol
     /// (stdio)
-    Mcp,
+    Mcp(RedactArgs),
 
     /// Drive a persistent PTY with one tape-language line at a time
     #[command(after_help = EXIT_CODES_HELP)]
@@ -115,25 +117,29 @@ struct ExecArgs {
     program: Vec<String>,
 }
 
-#[derive(Args)]
-struct RunOptions {
+/// The options `run` and `exec` share.
+#[derive(Debug, Args)]
+pub struct RunOptions {
     /// Emit a machine-readable JSON run report on stdout
     #[arg(long)]
-    json: bool,
+    pub json: bool,
 
     /// Suppress progress output (errors are still printed)
     #[arg(long)]
-    quiet: bool,
+    pub quiet: bool,
 
     /// Whole-run wall-clock budget (e.g. 30s, 2m). On expiry the run fails
     /// with exit 4, reason `run_timeout`, and still writes report + forensics
     #[arg(long, value_parser = parse_timeout)]
-    timeout: Option<Duration>,
+    pub timeout: Option<Duration>,
 
     /// Stream the session to a .jsonl timeline as it runs (crash-safe;
     /// render it later with `vhs-rs render`)
     #[arg(long, value_name = "PATH")]
-    record: Option<String>,
+    pub record: Option<String>,
+
+    #[command(flatten)]
+    pub redact: RedactArgs,
 }
 
 pub(crate) fn parse_timeout(s: &str) -> Result<Duration, String> {
@@ -168,7 +174,7 @@ pub fn main() -> i32 {
         Some(Cmd::Check(args)) => check(args),
         Some(Cmd::Record(req)) => crate::record::record(&req),
         Some(Cmd::New(args)) => new_tape(&args.path),
-        Some(Cmd::Mcp) => crate::repl::mcp::serve(),
+        Some(Cmd::Mcp(redact)) => crate::repl::mcp::serve(&redact),
         Some(Cmd::Render(req)) => crate::cmd_render::render(&req),
         Some(Cmd::Repl(req)) => crate::repl::repl(&req),
         None => run(cli.run),
@@ -219,13 +225,21 @@ fn read_tape(path: &str) -> Result<String, String> {
 /// Run-report JSON for a run that never started (unreadable tape, parse
 /// errors): same shape as a real report — `status`, `exit_code`, `failure` —
 /// plus a top-level `errors` array with the per-error diagnostics.
-fn run_error_json(tape: &str, exit: ExitKind, message: &str, errors: &[ParseError]) -> String {
+fn run_error_json(
+    tape: &str,
+    exit: ExitKind,
+    message: &str,
+    errors: &[ParseError],
+    redactor: &Redactor,
+) -> String {
     let mut builder = ReportBuilder::new(tape);
+    builder.set_redactor(redactor.clone());
     builder.set_failure(None, exit.reason(), message);
     let report = builder.finish(exit);
     let mut v = serde_json::to_value(&report).expect("reports always serialize");
     if !errors.is_empty() {
         v["errors"] = errors_json(errors);
+        redactor.json(&mut v["errors"]);
     }
     format!("{v:#}")
 }
@@ -239,6 +253,7 @@ fn load_and_parse(
     cmd: &str,
     tape: Option<&str>,
     json: bool,
+    redactor: &Redactor,
 ) -> Result<(String, Vec<Command>), i32> {
     let Some(path) = tape else {
         eprintln!("vhs-rs: no tape given; usage: vhs_rs {cmd} <tape|-> (see --help)");
@@ -249,7 +264,10 @@ fn load_and_parse(
         Ok(t) => t,
         Err(msg) => {
             if json && cmd == "run" {
-                println!("{}", run_error_json(path, ExitKind::Runtime, &msg, &[]));
+                println!(
+                    "{}",
+                    run_error_json(path, ExitKind::Runtime, &msg, &[], redactor)
+                );
             } else if json {
                 println!(
                     "{}",
@@ -259,7 +277,7 @@ fn load_and_parse(
                     })
                 );
             }
-            eprintln!("{msg}");
+            eprintln!("{}", redactor.text(&msg));
             return Err(ExitKind::Runtime as i32);
         }
     };
@@ -272,7 +290,7 @@ fn load_and_parse(
         let message = format!("{} parse error(s)", errors.len());
         println!(
             "{}",
-            run_error_json(path, ExitKind::Parse, &message, &errors)
+            run_error_json(path, ExitKind::Parse, &message, &errors, redactor)
         );
     } else if json {
         println!(
@@ -282,39 +300,43 @@ fn load_and_parse(
             })
         );
     } else {
-        eprintln!("{}", render_parse_errors(&tape_src, &errors));
+        let errors = render_parse_errors(&tape_src, &errors);
+        eprintln!("{}", redactor.text(&errors));
     }
     Err(ExitKind::Parse as i32)
 }
 
 fn run(args: RunArgs) -> i32 {
+    let tape = args.tape.as_deref();
     let options = &args.options;
-    match load_and_parse("run", args.tape.as_deref(), options.json) {
-        Ok((path, commands)) => evaluate(&path, &commands, options, None),
+    let redactor = match load_redactor(tape.unwrap_or_default(), options) {
+        Ok(redactor) => redactor,
+        Err(code) => return code,
+    };
+    match load_and_parse("run", tape, options.json, &redactor) {
+        Ok((path, commands)) => evaluator::run(&path, &commands, options, None, &redactor),
         Err(code) => code,
     }
 }
 
-fn evaluate(
-    tape: &str,
-    commands: &[Command],
-    options: &RunOptions,
-    program: Option<&[String]>,
-) -> i32 {
-    crate::evaluator::run(
-        tape,
-        commands,
-        options.json,
-        options.quiet,
-        options.timeout,
-        options.record.as_deref(),
-        program,
-    )
+fn load_redactor(tape: &str, options: &RunOptions) -> Result<Redactor, i32> {
+    options.redact.load().map_err(|msg| {
+        if options.json {
+            let report = run_error_json(tape, ExitKind::Parse, &msg, &[], &Redactor::default());
+            println!("{report}");
+        }
+        eprintln!("vhs-rs: {msg}");
+        ExitKind::Parse as i32
+    })
 }
 
 /// `vhs-rs exec`: like `run`, with a program in place of the shell.
 fn exec(args: ExecArgs) -> i32 {
     let json = args.options.json;
+    let redactor = match load_redactor("exec", &args.options) {
+        Ok(redactor) => redactor,
+        Err(code) => return code,
+    };
     // Each `-o` is an `Output` line ahead of the tape.
     let mut commands = Vec::new();
     for path in &args.outputs {
@@ -326,16 +348,19 @@ fn exec(args: ExecArgs) -> i32 {
             let reason = errors.first().map_or("invalid path", |e| e.msg.as_str());
             let message = format!("--output {path}: {reason}");
             if json {
-                println!("{}", run_error_json("exec", ExitKind::Parse, &message, &[]));
+                println!(
+                    "{}",
+                    run_error_json("exec", ExitKind::Parse, &message, &[], &redactor)
+                );
             }
-            eprintln!("vhs-rs: {message}");
+            eprintln!("vhs-rs: {}", redactor.text(&message));
             return ExitKind::Parse as i32;
         }
         commands.extend(parsed);
     }
     let mut name = "exec".to_string();
     if args.tape.is_some() {
-        match load_and_parse("run", args.tape.as_deref(), json) {
+        match load_and_parse("run", args.tape.as_deref(), json, &redactor) {
             Ok((path, parsed)) => {
                 name = path;
                 commands.extend(parsed);
@@ -343,11 +368,22 @@ fn exec(args: ExecArgs) -> i32 {
             Err(code) => return code,
         }
     }
-    evaluate(&name, &commands, &args.options, Some(&args.program))
+    evaluator::run(
+        &name,
+        &commands,
+        &args.options,
+        Some(&args.program),
+        &redactor,
+    )
 }
 
 fn check(args: CheckArgs) -> i32 {
-    let (_, commands) = match load_and_parse("check", args.tape.as_deref(), args.json) {
+    let (_, commands) = match load_and_parse(
+        "check",
+        args.tape.as_deref(),
+        args.json,
+        &Redactor::default(),
+    ) {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };

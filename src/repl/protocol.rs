@@ -88,7 +88,7 @@ fn prepare(line: &str, last_id: &mut u64, spawned: bool) -> Result<Prepared, Val
     Ok((id, Some((cmds, resolved))))
 }
 
-pub(super) async fn run(req: &ReplRequest) -> i32 {
+pub(super) async fn run(req: &ReplRequest, redactor: Redactor) -> i32 {
     let mut out = std::io::stdout().lock();
     if !write_json_line(
         &mut out,
@@ -96,7 +96,7 @@ pub(super) async fn run(req: &ReplRequest) -> i32 {
     ) {
         return 4;
     }
-    let mut state = ReplState::new(req.strict, req.quiet, req.record.as_deref());
+    let mut state = ReplState::new(req.strict, req.quiet, req.record.as_deref(), redactor);
     let (mut lines, mut gone) = input();
     let mut sigterm = signal(SignalKind::terminate()).ok();
     let mut sigint = signal(SignalKind::interrupt()).ok();
@@ -120,7 +120,7 @@ pub(super) async fn run(req: &ReplRequest) -> i32 {
                 break;
             }
             Next::Line(Some(Err(e))) => {
-                write_json_line(&mut out, &failure(Value::Null, "protocol_error", &e));
+                state.send(&mut out, &failure(Value::Null, "protocol_error", &e));
                 state.stop("protocol_error", &e);
                 break;
             }
@@ -140,7 +140,7 @@ pub(super) async fn run(req: &ReplRequest) -> i32 {
         let (id, work) = match prepare(&line, &mut last_id, state.engine.is_some()) {
             Ok(prepared) => prepared,
             Err(response) => {
-                if !write_json_line(&mut out, &response) {
+                if !state.send(&mut out, &response) {
                     return 4;
                 }
                 continue;
@@ -170,7 +170,7 @@ pub(super) async fn run(req: &ReplRequest) -> i32 {
             }
         }
         let response = interrupted.unwrap_or_else(|| command_result(id, &events));
-        if !write_json_line(&mut out, &response) {
+        if !state.send(&mut out, &response) {
             state.write_forensics();
             return 4;
         }

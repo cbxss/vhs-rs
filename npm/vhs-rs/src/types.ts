@@ -80,7 +80,14 @@ export interface ProcessOptions {
   /** Grace period before force killing a process that fails to shut down. Default 5000. */
   shutdownTimeoutMs?: number;
 }
-export interface RunFileOptions extends ProcessOptions {
+export interface RedactOptions {
+  /**
+   * Strings to mask in every file, report and response. They are passed in the
+   * environment, not the arguments, and the recorded program doesn't see them.
+   */
+  redact?: string[];
+}
+export interface RunFileOptions extends ProcessOptions, RedactOptions {
   record?: string;
 }
 export interface RunOptions extends RunFileOptions {
@@ -92,7 +99,7 @@ export interface ExecOptions extends RunFileOptions {
   /** Files to write, in any format a tape's `Output` accepts. */
   outputs?: string[];
 }
-export interface SessionOptions extends ProcessOptions {
+export interface SessionOptions extends ProcessOptions, RedactOptions {
   record?: string;
   strict?: boolean;
   shell?: string;
@@ -113,7 +120,7 @@ export interface MatchOptions {
   scope?: "line" | "screen" | "output";
   timeoutMs?: number;
 }
-export interface RenderOptions extends ProcessOptions {
+export interface RenderOptions extends ProcessOptions, RedactOptions {
   outputs: string[];
   theme?: string;
   idleLimitMs?: number;

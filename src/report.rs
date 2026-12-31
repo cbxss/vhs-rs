@@ -9,6 +9,7 @@
 use crate::command::Command;
 use crate::error::ExitKind;
 use crate::pty::ExitStatus;
+use crate::redact::Redactor;
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
@@ -136,6 +137,7 @@ pub struct RunReport {
 /// Incrementally assembles a `RunReport` during evaluation.
 #[derive(Debug)]
 pub struct ReportBuilder {
+    redactor: Redactor,
     tape: String,
     started: Instant,
     term: Option<TermInfo>,
@@ -148,6 +150,7 @@ pub struct ReportBuilder {
 impl ReportBuilder {
     pub fn new(tape: impl Into<String>) -> Self {
         Self {
+            redactor: Redactor::default(),
             tape: tape.into(),
             started: Instant::now(),
             term: None,
@@ -156,6 +159,11 @@ impl ReportBuilder {
             artifacts: Vec::new(),
             failure: None,
         }
+    }
+
+    /// Strings to mask in everything the finished report says.
+    pub fn set_redactor(&mut self, redactor: Redactor) {
+        self.redactor = redactor;
     }
 
     pub fn set_term(&mut self, cols: usize, rows: usize, shell: impl Into<String>) {
@@ -216,7 +224,8 @@ impl ReportBuilder {
         }
     }
 
-    pub fn finish(self, exit: ExitKind) -> RunReport {
+    pub fn finish(mut self, exit: ExitKind) -> RunReport {
+        self.redact();
         RunReport {
             version: 1,
             tape: self.tape,
@@ -229,6 +238,25 @@ impl ReportBuilder {
             artifacts: self.artifacts,
             failure: self.failure,
         }
+    }
+
+    fn redact(&mut self) {
+        let redactor = std::mem::take(&mut self.redactor);
+        if redactor.is_empty() {
+            return;
+        }
+        let mask = |s: &mut String| *s = redactor.text(s);
+        mask(&mut self.tape);
+        self.term.iter_mut().for_each(|t| mask(&mut t.shell));
+        if let Some(process) = &mut self.process {
+            process.argv = redactor.words(&process.argv);
+        }
+        for command in &mut self.commands {
+            mask(&mut command.command);
+            command.detail.iter_mut().for_each(|d| redactor.json(d));
+        }
+        self.artifacts.iter_mut().for_each(|a| mask(&mut a.path));
+        self.failure.iter_mut().for_each(|f| mask(&mut f.message));
     }
 }
 

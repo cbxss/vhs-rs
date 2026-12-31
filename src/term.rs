@@ -130,6 +130,26 @@ impl Term {
         lines.join("\n")
     }
 
+    /// [`Term::snapshot`], with the lines kept in scrollback above the screen.
+    pub(crate) fn all_lines(&self) -> GridSnapshot {
+        let (cols, rows) = self.vt.size();
+        let mut cells = Vec::new();
+        for line in self.vt.lines() {
+            let start = cells.len();
+            cells.extend(line.cells().iter().take(cols).map(convert_cell));
+            cells.resize(start + cols, Cell::default());
+        }
+        let total = cells.len() / cols;
+        let mut cursor = self.cursor();
+        cursor.row += total.saturating_sub(rows);
+        GridSnapshot {
+            cols,
+            rows: total,
+            cells,
+            cursor,
+        }
+    }
+
     /// The line under the cursor, trailing-trimmed (VHS `CurrentLine`
     /// semantics, used by `Wait+Line` / `Assert+Line`).
     pub fn current_line(&self) -> String {

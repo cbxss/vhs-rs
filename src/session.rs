@@ -19,9 +19,10 @@ use std::time::{Duration, Instant};
 
 use crate::output::{CommandOutput, Position};
 use crate::pty::{ExitStatus, Pty};
+use crate::redact::{Painter, Redactor};
 use crate::resolve::Scope;
 use crate::respond::{self, Scanner};
-use crate::snapshot::{SessionEvent, SessionEventKind};
+use crate::snapshot::{GridSnapshot, SessionEvent, SessionEventKind};
 use crate::term::Term;
 use crate::theme::Theme;
 
@@ -89,9 +90,15 @@ pub struct Session {
     queries: Scanner,
     input_modes: BTreeSet<u16>,
     theme: Theme,
+    redactor: Redactor,
+    /// Present when there is something to redact.
+    painter: Option<Painter>,
     exited: bool,
     input_pending: bool,
     output: CommandOutput,
+    /// The real output, for [`Scope::Output`] checks while `events` is
+    /// redacted. Empty otherwise; never written anywhere.
+    raw: Vec<SessionEvent>,
 }
 
 impl Session {
@@ -118,15 +125,27 @@ impl Session {
             queries: Scanner::default(),
             input_modes: BTreeSet::new(),
             theme: crate::theme::default_theme(),
+            redactor: Redactor::default(),
+            painter: None,
             exited: false,
             input_pending: false,
             output: CommandOutput::new(),
+            raw: Vec::new(),
         })
     }
 
     /// Sets the colors reported to programs that ask for them.
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    /// Masks strings in [`screen`](Self::screen) and in the event log, which
+    /// then holds repaints of the masked screen instead of the raw output.
+    /// Call it before reading any output.
+    pub fn set_redactor(&mut self, redactor: Redactor) {
+        let (cols, rows) = self.term.size();
+        self.painter = (!redactor.is_empty()).then(|| Painter::new(redactor.clone(), cols, rows));
+        self.redactor = redactor;
     }
 
     /// Consumes everything currently readable from the PTY without blocking,
@@ -237,7 +256,14 @@ impl Session {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.pty.resize(cols as u16, rows as u16);
         self.term.resize(cols, rows);
-        self.push_event(SessionEventKind::Resize(cols, rows));
+        let resize = SessionEventKind::Resize(cols, rows);
+        if self.painter.is_some() {
+            self.raw.push(SessionEvent {
+                time: self.start.elapsed(),
+                kind: resize.clone(),
+            });
+        }
+        self.push_event(resize);
     }
 
     /// Records that the child exited (idempotent).
@@ -285,7 +311,14 @@ impl Session {
         Ok(status)
     }
 
-    /// The screen model.
+    /// The visible screen, redacted: what may be stored, reported or drawn.
+    pub fn screen(&self) -> GridSnapshot {
+        self.redactor.screen(&self.term)
+    }
+
+    /// The screen model, never redacted: for matching patterns and encoding
+    /// keys. Anything that leaves the process comes from
+    /// [`screen`](Self::screen).
     pub fn term(&self) -> &Term {
         &self.term
     }
@@ -309,8 +342,23 @@ impl Session {
         match scope {
             Scope::Line => Some(self.term.current_line()),
             Scope::Screen => Some(self.term.text()),
-            Scope::Output => self.output.text(&self.events),
+            Scope::Output => self
+                .output
+                .text(log(&self.painter, &self.raw, &self.events)),
         }
+    }
+
+    /// [`scope_text`](Self::scope_text), redacted: for reports and messages.
+    pub fn shown_text(&mut self, scope: Scope) -> Option<String> {
+        if scope == Scope::Output {
+            let log = log(&self.painter, &self.raw, &self.events);
+            return self.output.shown(log, &self.redactor);
+        }
+        let screen = self.screen();
+        Some(match scope {
+            Scope::Line => screen.line(screen.cursor.row),
+            _ => screen.text(),
+        })
     }
 
     /// The recorded event log (replayed at encode time).
@@ -348,7 +396,7 @@ impl Session {
             self.term.feed(&text[fed..end]);
             fed = end;
             let at = Position {
-                event: self.events.len(),
+                event: log(&self.painter, &self.raw, &self.events).len(),
                 byte: end,
             };
             self.output
@@ -371,7 +419,19 @@ impl Session {
         }
         self.term.feed(&text[fed..]);
         self.input_pending = false;
-        self.push_event(SessionEventKind::Output(text));
+        let shown = match &mut self.painter {
+            Some(painter) => {
+                self.raw.push(SessionEvent {
+                    time: self.start.elapsed(),
+                    kind: SessionEventKind::Output(text),
+                });
+                painter.paint(&self.term)
+            }
+            None => Some(text),
+        };
+        if let Some(shown) = shown {
+            self.push_event(SessionEventKind::Output(shown));
+        }
     }
 
     fn push_event(&mut self, kind: SessionEventKind) {
@@ -380,6 +440,16 @@ impl Session {
             kind,
         });
     }
+}
+
+/// The log with the program's real output. Not a method, so that `output` can
+/// be borrowed mutably beside it.
+fn log<'a>(
+    painter: &Option<Painter>,
+    raw: &'a [SessionEvent],
+    events: &'a [SessionEvent],
+) -> &'a [SessionEvent] {
+    if painter.is_some() { raw } else { events }
 }
 
 #[cfg(test)]

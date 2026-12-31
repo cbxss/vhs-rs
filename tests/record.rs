@@ -41,6 +41,21 @@ async fn wait_for(s: &mut Session, what: &str) -> String {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn redacts_what_it_saves_but_not_what_you_see() {
+    let dir = scratch("redact");
+    let mut s = start(&dir, "out.cast --save s.jsonl --redact hunter2 -- cat text");
+    std::fs::write(dir.join("text"), "a hunter2 b").unwrap();
+    let end = wait_for(&mut s, "code=0").await;
+    assert!(end.contains("wrote out.cast"), "{end}");
+    s.shutdown().await.unwrap();
+    for file in ["out.cast", "s.jsonl"] {
+        let saved = std::fs::read_to_string(dir.join(file)).unwrap();
+        assert!(saved.contains("a ******* b"), "{file}: {saved}");
+        assert!(!saved.contains("hunter2"), "{file}: {saved}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn records_a_shell_session() {
     let dir = scratch("shell");
     let mut s = start(&dir, "out.gif --save s.jsonl --columns 60 --rows 12");

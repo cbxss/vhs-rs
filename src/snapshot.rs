@@ -76,19 +76,21 @@ impl GridSnapshot {
     /// The screen as plain text: one line per row, trailing whitespace trimmed
     /// per line (matching VHS's buffer semantics for Wait/Assert/goldens).
     pub fn text(&self) -> String {
-        let mut lines = Vec::with_capacity(self.rows);
-        for row in 0..self.rows {
-            let mut line = String::with_capacity(self.cols);
-            for col in 0..self.cols {
-                let cell = self.cell(col, row);
-                if cell.width == 0 {
-                    continue; // wide-char continuation
-                }
-                line.push(cell.ch);
-            }
-            lines.push(line.trim_end().to_string());
-        }
+        let lines: Vec<String> = (0..self.rows).map(|row| self.line(row)).collect();
         lines.join("\n")
+    }
+
+    /// One row of [`text`](Self::text).
+    pub fn line(&self, row: usize) -> String {
+        let mut line = String::with_capacity(self.cols);
+        for col in 0..self.cols {
+            let cell = self.cell(col, row);
+            if cell.width == 0 {
+                continue; // wide-char continuation
+            }
+            line.push(cell.ch);
+        }
+        line.trim_end().to_string()
     }
 }
 

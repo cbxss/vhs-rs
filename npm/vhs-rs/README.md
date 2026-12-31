@@ -51,6 +51,10 @@ was killed; `unfinished` means vhs-rs stopped it, for example on a timeout. A
 failing program gives the report status `command_failed` and doesn't throw. With
 `tape`, keys are sent and the screen is checked while it runs.
 
+`redact: [process.env.API_TOKEN]` in the options of `run`, `runFile`,
+`exec`, `createSession` or `render` masks those strings in every file, report and
+response. See [Redaction](https://github.com/cbxss/vhs-rs/blob/main/docs/REFERENCE.md#redaction).
+
 `runFile(path, options)` reads a tape file; `check({ tape })` returns diagnostics.
 `run`/`runFile`/`exec` return a report even for parse errors, assertion failures, wait
 timeouts and ordinary runtime errors. Transport/startup errors and cancellation

@@ -372,6 +372,42 @@ test("batch cancellation and session budget", async (t) => {
   );
 });
 
+test("redact masks reports, screens, files and errors", async (t) => {
+  const cwd = await scratch(t);
+  const secret = "hunter2-Zq9";
+  const options = { cwd, redact: [secret] };
+  const tape = `Type "echo ${secret} $VHS_RS_REDACT."\nEnter\nWait\nCapture run.txt\n`;
+  const result = await run({ tape, record: "run.jsonl", ...options });
+  assert.equal(
+    result.commands[0].command.slice(0, 22),
+    "Type echo *********** ",
+  );
+  assert.match(await readFile(join(cwd, "run.txt"), "utf8"), /^\*{11} \.$/m);
+
+  const ran = await exec(["echo", secret], { ...options, outputs: ["e.cast"] });
+  assert.deepEqual(ran.process.argv, ["echo", "*".repeat(11)]);
+  assert.doesNotMatch(await readFile(join(cwd, "e.cast"), "utf8"), /hunt/);
+
+  const s = await session(t, { ...options, record: "session.jsonl" });
+  await s.type(`echo ${secret}`);
+  assert.match((await s.screen()).screen_text, /echo \*{11}$/m);
+  await assert.rejects(s.assert(`${secret} no`), (error) => {
+    assert.doesNotMatch(error.message + JSON.stringify(error.detail), /hunt/);
+    return error.reason === "assert_failed";
+  });
+  await s.close();
+  for (const file of ["run.jsonl", "session.jsonl"])
+    assert.doesNotMatch(await readFile(join(cwd, file), "utf8"), /hunt/);
+
+  await run({ tape, record: "raw.jsonl", cwd });
+  await render("raw.jsonl", { ...options, outputs: ["raw.cast"] });
+  assert.doesNotMatch(await readFile(join(cwd, "raw.cast"), "utf8"), /hunt/);
+  await assert.rejects(
+    run({ tape, cwd, redact: [""] }),
+    reason("invalid_argument"),
+  );
+});
+
 function raw() {
   const child = spawn(resolveBinary(), ["repl", "--json-input", "--quiet"], {
     stdio: "pipe",
