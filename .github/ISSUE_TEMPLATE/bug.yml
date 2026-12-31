@@ -20,6 +20,6 @@ body:
     id: version
     attributes:
       label: Version and system
-      placeholder: vhs-rs 0.4.0, macOS 15 on Apple Silicon
+      placeholder: vhs-rs 0.5.0, macOS 15 on Apple Silicon
     validations:
       required: true

@@ -215,7 +215,7 @@ the job, is annotated on the tape's line, and has its screenshot uploaded:
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: cbxss/vhs-rs@v0.4.0
+- uses: cbxss/vhs-rs@v0.5.0
   with:
     tapes: |
       demo.tape
@@ -236,7 +236,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: cbxss/vhs-rs@v0.4.0
+      - uses: cbxss/vhs-rs@v0.5.0
         with:
           tapes: demo.tape
       - run: |

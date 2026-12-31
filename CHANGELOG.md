@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-31)
 
 - **Known strings can be masked in everything vhs-rs writes**: `--redact-env NAME` and `--redact TEXT` on `run`, `exec`, `record`, `render`, `repl` and `mcp`, the `VHS_RS_REDACT` environment variable, and `redact` in the TypeScript SDK. They cover GIFs, videos, screenshots, text, recordings, reports and error messages. See [Redaction](docs/REFERENCE.md#redaction).
 - `vhs-rs exec -- program args` runs one program in the terminal and reports its exit code or signal as `process` in the JSON report. A failing program gives the new exit code 5, `command_failed`. In TypeScript, use `exec(["program", "args"])`.
