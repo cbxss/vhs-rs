@@ -182,6 +182,9 @@ fn match_command(
     if let Some(pattern) = &pattern {
         regex::Regex::new(pattern).map_err(|e| e.to_string())?;
     }
+    if pattern.is_none() && scope == Scope::Output {
+        return Err("output scope needs a pattern".into());
+    }
     let scope = scope.name();
     let args = pattern.map_or_else(|| scope.into(), |p| format!("{scope} {p}"));
     Ok(command(kind, args, duration(timeout)))

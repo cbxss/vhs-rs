@@ -99,8 +99,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `Wait[+Line|+Screen][@<timeout>] [/regex/]` and
-    /// `Assert[+Screen|+Line][@<timeout>] /regex/` (vhs_rs extension) share a
+    /// `Wait[+Line|+Screen|+Output][@<timeout>] [/regex/]` and
+    /// `Assert[+Screen|+Line|+Output][@<timeout>] /regex/` (vhs_rs extension) share a
     /// grammar; they differ only in default scope and whether the regex is
     /// required (Wait falls back to the default WaitPattern, Assert errors —
     /// without a timeout an Assert checks immediately, with one it retries
@@ -117,7 +117,10 @@ impl<'a> Parser<'a> {
         if self.peek.token_type == TokenType::Plus {
             self.next_token();
             let Some(scope) = scope_literal(&self.peek) else {
-                self.error(self.peek.clone(), format!("{name}+ expects Line or Screen"));
+                self.error(
+                    self.peek.clone(),
+                    format!("{name}+ expects Line, Screen or Output"),
+                );
                 return cmd;
             };
             cmd.args = scope.into();
@@ -141,7 +144,8 @@ impl<'a> Parser<'a> {
         }
 
         if self.peek.token_type != TokenType::Regex {
-            if regex_required {
+            // The default WaitPattern is the prompt, which is never output.
+            if regex_required || cmd.args == "Output" {
                 self.error(self.cur.clone(), format!("{name} expects /regex/"));
             }
             // Otherwise fall back to the default WaitPattern.
@@ -599,6 +603,7 @@ fn scope_literal(token: &Token) -> Option<&'static str> {
         TokenType::String if token.literal == "Line" => Some("Line"),
         TokenType::String if token.literal == "Screen" => Some("Screen"),
         TokenType::Screen => Some("Screen"),
+        TokenType::Output => Some("Output"),
         _ => None,
     }
 }

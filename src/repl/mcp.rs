@@ -16,7 +16,7 @@ and read or photograph the screen. Use it for interactive programs (editors, TUI
 REPLs) that plain shell execution can't handle, and to check how a program looks. A terminal \
 opens on first use. Prefer terminal_wait with a pattern over guessing delays. Patterns are Rust \
 regexes matched against visible text, including the echoed command itself, so anchor them: \
-(?m)^done$. To save a GIF of a session call terminal_record before terminal_close, or write a \
+(?m)^done$, or use scope output to match only what the last command printed. To save a GIF of a session call terminal_record before terminal_close, or write a \
 tape and use tape_run.";
 
 type State = ReplState<'static>;
@@ -165,7 +165,7 @@ fn tools() -> Value {
         })
     };
     let pattern = json!({"type": "string", "description": "Rust regex. (?m) makes ^ and $ match at line boundaries."});
-    let scope = json!({"type": "string", "enum": ["screen", "line"], "description": "Match the whole screen (default with a pattern) or only the cursor's line."});
+    let scope = json!({"type": "string", "enum": ["screen", "line", "output"], "description": "Match the whole screen (default with a pattern), only the cursor's line, or only what the most recent shell command printed, without the echoed command or earlier output."});
     json!([
         tool(
             "terminal_open",

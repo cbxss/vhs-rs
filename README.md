@@ -146,9 +146,19 @@ prints `41`, and exits with code `1`:
 | 4 | Runtime, I/O, PTY, interruption, or run-budget error |
 
 **Screen assertions inspect visible text, including echoed input and earlier
-output.** `Assert /hello/` can match the command `echo hello` itself. Use an
-anchored output line such as `Assert /(?m)^hello$/`, a computed result, or a
-specific screen state. Clear stale output when it could satisfy a later check.
+output.** `Assert /hello/` can match the command `echo hello` itself. Use
+`Assert+Output` to check only what the most recent command printed:
+
+```elixir
+Type "npm test"
+Enter
+Wait+Output@60s /PASS:/
+Wait
+Assert+Output /0 failed/
+```
+
+An echoed `PASS:` or one left over from an earlier command doesn't count.
+[How it works](https://github.com/cbxss/vhs-rs/blob/main/docs/REFERENCE.md#checking-one-commands-output).
 
 `Wait` returning means its pattern matched. Tape success is not a check of each
 shell command's exit status: `false` followed by `Wait` can complete successfully.

@@ -17,7 +17,9 @@ use std::collections::BTreeSet;
 use std::io;
 use std::time::{Duration, Instant};
 
+use crate::output::{CommandOutput, Position};
 use crate::pty::{ExitStatus, Pty};
+use crate::resolve::Scope;
 use crate::respond::{self, Scanner};
 use crate::snapshot::{SessionEvent, SessionEventKind};
 use crate::term::Term;
@@ -84,6 +86,7 @@ pub struct Session {
     theme: Theme,
     exited: bool,
     input_pending: bool,
+    output: CommandOutput,
 }
 
 impl Session {
@@ -112,6 +115,7 @@ impl Session {
             theme: crate::theme::default_theme(),
             exited: false,
             input_pending: false,
+            output: CommandOutput::new(),
         })
     }
 
@@ -191,6 +195,7 @@ impl Session {
         if !bytes.is_empty() {
             self.input_pending = true;
         }
+        self.output.input(bytes);
         self.pty.write_all(bytes).await
     }
 
@@ -258,6 +263,23 @@ impl Session {
         &self.term
     }
 
+    /// Whether the shell reports where commands start, which
+    /// [`Scope::Output`] needs.
+    pub fn marks_commands(&self) -> bool {
+        self.output.available()
+    }
+
+    /// The text a Wait/Assert with `scope` looks at. `None` for
+    /// [`Scope::Output`] while there is no command to look at: none has run,
+    /// or a line was just entered and hasn't started yet.
+    pub fn scope_text(&mut self, scope: Scope) -> Option<String> {
+        match scope {
+            Scope::Line => Some(self.term.current_line()),
+            Scope::Screen => Some(self.term.text()),
+            Scope::Output => self.output.text(&self.events),
+        }
+    }
+
     /// The recorded event log (replayed at encode time).
     pub fn events(&self) -> &[SessionEvent] {
         &self.events
@@ -289,6 +311,15 @@ impl Session {
             let Some(query) = self.queries.push(ch) else {
                 continue;
             };
+            let end = i + ch.len_utf8();
+            self.term.feed(&text[fed..end]);
+            fed = end;
+            let at = Position {
+                event: self.events.len(),
+                byte: end,
+            };
+            self.output
+                .observe(&query, at, self.term.cursor(), self.term.size());
             if let Some((modes, on)) = respond::input_modes(&query) {
                 for mode in modes {
                     if on {
@@ -299,9 +330,6 @@ impl Session {
                 }
                 continue;
             }
-            let end = i + ch.len_utf8();
-            self.term.feed(&text[fed..end]);
-            fed = end;
             let (cursor, (cols, _)) = (self.term.cursor(), self.term.size());
             if let Some(reply) = respond::reply(&query, cursor, cols, &self.theme) {
                 // Dropped if the child's input buffer is full or it is gone.

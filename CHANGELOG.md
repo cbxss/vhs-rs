@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `Assert+Output` and `Wait+Output` match only what the most recent command printed. The echoed command and earlier output can't satisfy them. Also `scope: "output"` in the TypeScript SDK, JSON protocol and MCP tools.
 - `Wait` and `Assert` patterns ending in a backslash are reported as errors. They crashed `check` and `repl`, or swallowed the next line.
 - GIFs and videos show the current screen as soon as `Show` runs. Work done while hidden stayed missing until the program printed again.
 - The pause at the end of a tape is kept in GIFs when the cursor doesn't blink, when a program hides it, and when the pause is longer than 30 seconds.

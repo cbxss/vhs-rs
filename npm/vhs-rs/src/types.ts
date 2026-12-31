@@ -92,7 +92,8 @@ export interface SessionOptions extends ProcessOptions {
   theme?: string;
 }
 export interface MatchOptions {
-  scope?: "line" | "screen";
+  /** `output` is what the most recent shell command printed; it needs a pattern. */
+  scope?: "line" | "screen" | "output";
   timeoutMs?: number;
 }
 export interface RenderOptions extends ProcessOptions {
