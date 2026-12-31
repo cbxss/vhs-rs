@@ -25,7 +25,8 @@ Exit codes:
   1  assert failure
   2  parse/validation error
   3  wait timeout
-  4  runtime/IO/PTY error";
+  4  runtime/IO/PTY error
+  5  the command run by `exec` failed";
 
 #[derive(Parser)]
 #[command(
@@ -49,6 +50,10 @@ enum Cmd {
     /// Execute a tape against a real PTY
     #[command(after_help = EXIT_CODES_HELP)]
     Run(RunArgs),
+
+    /// Run a program in a terminal and report its exit code or signal
+    #[command(after_help = EXIT_CODES_HELP)]
+    Exec(ExecArgs),
 
     /// Parse and validate a tape without executing it
     #[command(after_help = EXIT_CODES_HELP)]
@@ -86,6 +91,32 @@ struct RunArgs {
     /// Tape file to run (`-` for stdin)
     tape: Option<String>,
 
+    #[command(flatten)]
+    options: RunOptions,
+}
+
+#[derive(Args)]
+struct ExecArgs {
+    /// Tape that sends keys to the program and checks its screen (`-` for
+    /// stdin)
+    #[arg(long, value_name = "TAPE")]
+    tape: Option<String>,
+
+    /// File to write, repeatable; same formats as `Output` in a tape
+    #[arg(short, long = "output", value_name = "PATH")]
+    outputs: Vec<String>,
+
+    #[command(flatten)]
+    options: RunOptions,
+
+    /// Program and arguments, run directly rather than through a shell:
+    /// `vhs-rs exec -- cargo test`
+    #[arg(last = true, required = true)]
+    program: Vec<String>,
+}
+
+#[derive(Args)]
+struct RunOptions {
     /// Emit a machine-readable JSON run report on stdout
     #[arg(long)]
     json: bool,
@@ -133,6 +164,7 @@ pub fn main() -> i32 {
 
     match cli.command {
         Some(Cmd::Run(args)) => run(args),
+        Some(Cmd::Exec(args)) => exec(args),
         Some(Cmd::Check(args)) => check(args),
         Some(Cmd::Record(req)) => crate::record::record(&req),
         Some(Cmd::New(args)) => new_tape(&args.path),
@@ -256,19 +288,62 @@ fn load_and_parse(
 }
 
 fn run(args: RunArgs) -> i32 {
-    let (path, commands) = match load_and_parse("run", args.tape.as_deref(), args.json) {
-        Ok(parsed) => parsed,
-        Err(code) => return code,
-    };
+    let options = &args.options;
+    match load_and_parse("run", args.tape.as_deref(), options.json) {
+        Ok((path, commands)) => evaluate(&path, &commands, options, None),
+        Err(code) => code,
+    }
+}
 
+fn evaluate(
+    tape: &str,
+    commands: &[Command],
+    options: &RunOptions,
+    program: Option<&[String]>,
+) -> i32 {
     crate::evaluator::run(
-        &path,
-        &commands,
-        args.json,
-        args.quiet,
-        args.timeout,
-        args.record.as_deref(),
+        tape,
+        commands,
+        options.json,
+        options.quiet,
+        options.timeout,
+        options.record.as_deref(),
+        program,
     )
+}
+
+/// `vhs-rs exec`: like `run`, with a program in place of the shell.
+fn exec(args: ExecArgs) -> i32 {
+    let json = args.options.json;
+    // Each `-o` is an `Output` line ahead of the tape.
+    let mut commands = Vec::new();
+    for path in &args.outputs {
+        let quote = ['"', '\'', '`'].into_iter().find(|q| !path.contains(*q));
+        let (parsed, errors) = quote.map_or_else(Default::default, |q| {
+            crate::parse_tape(&format!("Output {q}{path}{q}"))
+        });
+        if parsed.len() != 1 || !errors.is_empty() {
+            let reason = errors.first().map_or("invalid path", |e| e.msg.as_str());
+            let message = format!("--output {path}: {reason}");
+            if json {
+                println!("{}", run_error_json("exec", ExitKind::Parse, &message, &[]));
+            }
+            eprintln!("vhs-rs: {message}");
+            return ExitKind::Parse as i32;
+        }
+        commands.extend(parsed);
+    }
+    let mut name = "exec".to_string();
+    if args.tape.is_some() {
+        match load_and_parse("run", args.tape.as_deref(), json) {
+            Ok((path, parsed)) => {
+                name = path;
+                commands.extend(parsed);
+            }
+            Err(code) => return code,
+        }
+    }
+    evaluate(&name, &commands, &args.options, Some(&args.program))
 }
 
 fn check(args: CheckArgs) -> i32 {

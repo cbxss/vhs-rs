@@ -144,6 +144,7 @@ prints `41`, and exits with code `1`:
 | 2 | Parse or validation error |
 | 3 | Wait timed out |
 | 4 | Runtime, I/O, PTY, interruption, or run-budget error |
+| 5 | The command run by `vhs-rs exec` failed |
 
 **Screen assertions inspect visible text, including echoed input and earlier
 output.** `Assert /hello/` can match the command `echo hello` itself. Use an
@@ -152,7 +153,8 @@ specific screen state. Clear stale output when it could satisfy a later check.
 
 `Wait` returning means its pattern matched. Tape success is not a check of each
 shell command's exit status: `false` followed by `Wait` can complete successfully.
-To check a command's status, print it immediately and assert on the output:
+To check one command's own status, [run it with `exec`](#check-a-commands-exit-status).
+Inside a longer shell session, print it immediately and assert on the output:
 
 ```elixir
 Type "false; printf 'command-status:%s\n' $?"
@@ -162,6 +164,24 @@ Assert /(?m)^command-status:0$/
 ```
 
 This fails as intended because the command prints `command-status:1`.
+
+### Check a command's exit status
+
+`vhs-rs exec` runs one program directly in the terminal, without a shell, waits
+for it to exit, and reports its exit code or signal next to the recording:
+
+```sh
+vhs-rs exec --json --timeout 5m -o test.gif -- cargo test
+```
+
+```json
+"process": { "argv": ["cargo", "test"], "status": "exited", "exit_code": 101 }
+```
+
+vhs-rs itself exits with 0 if the program did, and with 5 if it returned
+another code or was killed. Add `--tape keys.tape` to send keys and check the
+screen while it runs. See the
+[reference](https://github.com/cbxss/vhs-rs/blob/main/docs/REFERENCE.md#run-one-command).
 
 ## Run it in CI
 

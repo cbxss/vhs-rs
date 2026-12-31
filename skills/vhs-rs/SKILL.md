@@ -37,11 +37,11 @@ Sleep 1s
 ## Get assertions right
 
 - Patterns match all visible text, **including the command you typed**. `Assert /hello/` passes on `echo hello` even if nothing ran. Anchor to an output line, `/(?m)^hello$/`, or assert on a computed value.
-- A failing command doesn't fail the tape. To check an exit status, type `cmd; echo "status:$?"` and assert `/(?m)^status:0$/`.
+- A failing command doesn't fail the tape. To check one program's exit status, use `vhs-rs exec --json -o out.gif -- program args` and read `process.exit_code` or `process.signal`; `--tape` sends it keys. In a shell session, type `cmd; echo "status:$?"` and assert `/(?m)^status:0$/`.
 - Never use `Sleep` to wait for something to finish. Use `Wait`.
 
 ## Read the result
 
-`run --json` prints one object. Check `exit_code`: 0 passed, 1 assertion failed, 2 tape syntax error, 3 wait timed out, 4 runtime error. On failure, `failure.command_index` names the command, that command's `detail.screen_text` is exactly what was on screen, and `<name>.failure.png` is a picture of it. Read the screen text before changing the tape.
+`run --json` prints one object. Check `exit_code`: 0 passed, 1 assertion failed, 2 tape syntax error, 3 wait timed out, 4 runtime error, 5 the program run by `exec` failed. On failure, `failure.command_index` names the command, that command's `detail.screen_text` is exactly what was on screen, and `<name>.failure.png` is a picture of it. Read the screen text before changing the tape.
 
 After making a GIF or screenshot, look at the image before calling it done.
