@@ -8,6 +8,7 @@
 
 use crate::command::Command;
 use crate::error::ExitKind;
+use crate::pty::ExitStatus;
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
@@ -64,7 +65,8 @@ pub struct Failure {
     pub command_index: Option<usize>,
     /// Machine-stable reason. Matches `status` except where a more specific
     /// cause exists: assert_failed | wait_timeout | runtime_error |
-    /// child_exited | run_timeout | interrupted | parse_error.
+    /// child_exited | run_timeout | interrupted | parse_error |
+    /// command_failed.
     pub reason: String,
     pub message: String,
 }
@@ -76,16 +78,55 @@ pub struct TermInfo {
     pub shell: String,
 }
 
+/// The program `vhs-rs exec` ran.
+#[derive(Debug, Serialize)]
+pub struct Process {
+    pub argv: Vec<String>,
+    #[serde(flatten)]
+    pub outcome: ProcessOutcome,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProcessOutcome {
+    Exited {
+        exit_code: i32,
+    },
+    Signaled {
+        signal: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signal_name: Option<&'static str>,
+    },
+    /// The run ended first (failed check, timeout, interruption), so vhs-rs
+    /// stopped the program and it has no status of its own.
+    Unfinished,
+}
+
+impl From<ExitStatus> for ProcessOutcome {
+    fn from(status: ExitStatus) -> Self {
+        match status {
+            ExitStatus::Exited(exit_code) => Self::Exited { exit_code },
+            ExitStatus::Signaled(signal) => Self::Signaled {
+                signal,
+                signal_name: status.signal_name(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct RunReport {
     pub version: u32,
     pub tape: String,
-    /// success | assert_failed | wait_timeout | runtime_error | parse_error
+    /// success | assert_failed | wait_timeout | runtime_error | parse_error |
+    /// command_failed
     pub status: String,
     pub exit_code: i32,
     pub duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub term: Option<TermInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<Process>,
     pub commands: Vec<CommandRecord>,
     pub artifacts: Vec<Artifact>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,6 +139,7 @@ pub struct ReportBuilder {
     tape: String,
     started: Instant,
     term: Option<TermInfo>,
+    process: Option<Process>,
     commands: Vec<CommandRecord>,
     artifacts: Vec<Artifact>,
     failure: Option<Failure>,
@@ -109,6 +151,7 @@ impl ReportBuilder {
             tape: tape.into(),
             started: Instant::now(),
             term: None,
+            process: None,
             commands: Vec::new(),
             artifacts: Vec::new(),
             failure: None,
@@ -121,6 +164,12 @@ impl ReportBuilder {
             rows,
             shell: shell.into(),
         });
+    }
+
+    /// Records the program `exec` started; `Unfinished` until its status is
+    /// known.
+    pub fn set_process(&mut self, argv: Vec<String>, outcome: ProcessOutcome) {
+        self.process = Some(Process { argv, outcome });
     }
 
     /// Records an executed command. `detail` carries per-command structure
@@ -175,6 +224,7 @@ impl ReportBuilder {
             exit_code: exit as i32,
             duration_ms: self.started.elapsed().as_millis() as u64,
             term: self.term,
+            process: self.process,
             commands: self.commands,
             artifacts: self.artifacts,
             failure: self.failure,

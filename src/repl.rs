@@ -414,6 +414,7 @@ async fn ensure_engine(state: &mut ReplState<'_>, out: &mut impl Write) -> Resul
         tape_name: TAPE_NAME,
         settings: std::mem::take(&mut state.settings),
         spawn_env: std::mem::take(&mut state.spawn_env),
+        program: None,
         outputs: &state.outputs,
         record: state.record,
         quiet: state.quiet,

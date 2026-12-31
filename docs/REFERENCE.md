@@ -18,7 +18,7 @@ pattern missed without opening a single file.
   "version": 1,
   "tape": "demo.tape",
   "status": "assert_failed",        // success | assert_failed | parse_error
-  "exit_code": 1,                   //   | wait_timeout | runtime_error
+  "exit_code": 1,                   //   | wait_timeout | runtime_error | command_failed
   "term": { "cols": 77, "rows": 21, "shell": "bash" },
   "commands": [
     { "index": 3, "line": 9, "col": 1, "command": "Wait Line",
@@ -48,7 +48,7 @@ Details an agent can rely on:
   `{line, col, message}` diagnostics) — one schema to parse, keyed on
   `status`. Even SIGINT/SIGTERM produce a final (partial) report.
 - `failure.reason` matches `status` except when a more specific cause is
-  known: `child_exited` (the shell died — a longer timeout won't help),
+  known: `child_exited` (the shell or program exited — a longer timeout won't help),
   `run_timeout` (`--timeout` expired), or `interrupted` (signal).
 - `vhs-rs run --timeout 60s …` puts a wall-clock budget on the whole run:
   on expiry it exits 4 with reason `run_timeout` — and still writes the
@@ -61,6 +61,45 @@ Details an agent can rely on:
   `{screen_text, cursor:{col,row,visible}}` in that command's `detail`.
 - Tapes read from stdin (`vhs-rs run -`) name their forensics
   `stdin.failure.txt` / `stdin.failure.png`.
+
+### Run one command
+
+`vhs-rs exec [options] -- program args` runs a program directly in the terminal
+and waits for it to exit. There is no shell, so arguments arrive exactly as
+given and no command line is echoed; use `-- sh -c '...'` for pipes and
+variables.
+
+| option | |
+| --- | --- |
+| `-o`, `--output PATH` | write a recording or capture, repeatable; same formats as `Output` |
+| `--record x.jsonl` | stream the timeline while the program runs |
+| `--tape PATH` | tape that sends keys and checks the screen (`-` for stdin) |
+| `--timeout 5m` | stop the program after this long; there is no limit by default |
+| `--json`, `--quiet` | as for `run` |
+
+The JSON report is the same as for `run`, plus `process`:
+
+```jsonc
+"process": { "argv": ["cargo", "test"], "status": "exited", "exit_code": 101 }
+"process": { "argv": ["./server"], "status": "signaled", "signal": 9, "signal_name": "SIGKILL" }
+"process": { "argv": ["./server"], "status": "unfinished" }
+```
+
+- `process.exit_code` is the program's. The top-level `exit_code` is vhs-rs's.
+- A non-zero code or a signal gives the run `status: "command_failed"` and exit
+  code 5. A failed `Wait` or `Assert`, a timeout or an interruption takes
+  precedence, and `process` is still reported.
+- `unfinished` means vhs-rs stopped the program because the run ended first.
+- A program that can't be started is a `runtime_error` without `process`.
+- `signal_name` is left out for signals without a name.
+- `argv` is in the report, and in recordings, so don't pass secrets there.
+- Without `--tape`, `tape` is `"exec"` and failure screenshots are named after
+  the first output, or `exec.failure.png`.
+
+After the tape's last command the run continues until the program exits. A tape
+starts at once instead of waiting for a prompt, so begin with
+`Wait+Screen /pattern/`. Typing after the program exited fails with reason
+`child_exited`. `Set Shell` is an error.
 
 ### Driving vhs-rs live
 
@@ -226,7 +265,8 @@ earlier are left out.
   counts as input to that command, and is part of its output if it is echoed.
 - Inside a program such as `python3`, the output is everything that program has
   printed since it started, including what you type into it.
-- It works in `bash`, `zsh` and `fish`, which vhs-rs sets up to report where
+- With `vhs-rs exec`, the output is everything the program has printed.
+- In a shell session it works in `bash`, `zsh` and `fish`, which vhs-rs sets up to report where
   commands start. In other shells it is a runtime error. Don't replace
   `PROMPT_COMMAND` or `PS0` in bash, or `PS1` or `PS2` in zsh: they carry those
   reports. Changing `PS1` in bash is fine.

@@ -96,6 +96,8 @@ pub(crate) struct CommandOutput {
     /// A line was entered at the prompt and the shell hasn't reacted yet.
     submitted: bool,
     region: Option<Region>,
+    /// The child is the command, so any marks are only part of its output.
+    everything: bool,
 }
 
 impl CommandOutput {
@@ -105,6 +107,22 @@ impl CommandOutput {
             marked: false,
             submitted: false,
             region: None,
+            everything: false,
+        }
+    }
+
+    /// Covers the whole session, for a child that is itself the command.
+    pub(crate) fn everything(size: (usize, usize)) -> Self {
+        Self {
+            region: Some(Region {
+                start: Position { event: 0, byte: 0 },
+                end: None,
+                cursor: Cursor::default(),
+                size,
+                replay: None,
+            }),
+            everything: true,
+            ..Self::new()
         }
     }
 
@@ -124,6 +142,9 @@ impl CommandOutput {
         cursor: Cursor,
         size: (usize, usize),
     ) {
+        if self.everything {
+            return;
+        }
         let mark = match query {
             Query::Csi(seq) if seq == "?2004l" && self.prompt == Prompt::Zle => "C",
             Query::Osc(body, _) => match body.strip_prefix("133;") {
@@ -169,9 +190,9 @@ impl CommandOutput {
         }
     }
 
-    /// Whether the shell marks its commands at all.
+    /// Whether it is known where commands start.
     pub(crate) const fn available(&self) -> bool {
-        self.marked
+        self.marked || self.everything
     }
 
     /// The most recent command's output, without blank lines around it.

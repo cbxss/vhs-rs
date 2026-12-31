@@ -245,6 +245,20 @@ impl Session {
         self.exited
     }
 
+    /// Why the program could not be started, if it could not.
+    pub fn exec_error(&self) -> Option<io::Error> {
+        self.pty.exec_error()
+    }
+
+    /// The child's exit status, or `None` while it is still running. This can
+    /// be known before EOF, when a background process keeps the terminal open.
+    ///
+    /// # Errors
+    /// Returns an error if `waitpid` fails.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.pty.try_wait()
+    }
+
     /// Graceful teardown: drains pending output, then ends (see [`Pty::shutdown`]) and
     /// reaps the child. Records the Exit event.
     ///
@@ -263,8 +277,14 @@ impl Session {
         &self.term
     }
 
-    /// Whether the shell reports where commands start, which
-    /// [`Scope::Output`] needs.
+    /// Treats everything printed from here on as one command's output, for a
+    /// child that is the command itself. Call it right after spawning.
+    pub(crate) fn track_all_output(&mut self) {
+        self.output = CommandOutput::everything(self.term.size());
+    }
+
+    /// Whether it is known where commands start, which [`Scope::Output`]
+    /// needs: the shell reports it, or the child is the command.
     pub fn marks_commands(&self) -> bool {
         self.output.available()
     }

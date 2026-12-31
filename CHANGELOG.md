@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `vhs-rs exec -- program args` runs one program in the terminal and reports its exit code or signal as `process` in the JSON report. A failing program gives the new exit code 5, `command_failed`.
 - `Assert+Output` and `Wait+Output` match only what the most recent command printed. The echoed command and earlier output can't satisfy them. Also `scope: "output"` in the TypeScript SDK, JSON protocol and MCP tools.
 - `Wait` and `Assert` patterns ending in a backslash are reported as errors. They crashed `check` and `repl`, or swallowed the next line.
 - GIFs and videos show the current screen as soon as `Show` runs. Work done while hidden stayed missing until the program printed again.
