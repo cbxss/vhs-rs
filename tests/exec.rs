@@ -198,3 +198,21 @@ fn rejects_what_it_cannot_do() {
     let out = with_stdin(&dir, &["exec"], "");
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn output_scope_covers_everything_the_program_printed() {
+    let dir = scratch("exec-output");
+    // The marks a shell would print don't cut the program's output short.
+    let script = r"printf 'first\n\033]133;A\007> \033]133;C\007'; read x; seq 100; echo got $x";
+    let r = exec(
+        &dir,
+        &["--tape", "-", "--", "sh", "-c", script],
+        "Wait+Output /^first\\n>$/\nType \"hey\"\nEnter\nWait+Output /(?m)^got hey$/\n\
+         Assert+Output /^first\\n/\nAssert+Output /never/\n",
+    );
+    assert_eq!(r["status"], "assert_failed", "{r:#}");
+    assert_eq!(
+        r["failure"]["message"],
+        "Assert /never/ did not match Output"
+    );
+}

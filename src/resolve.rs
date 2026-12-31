@@ -12,18 +12,19 @@
 //! disagree. Callers surface it as a runtime error, never a panic.
 
 use crate::command::Command;
-use crate::term::Term;
 use crate::token::TokenType;
 use crate::util::parse_duration;
 use regex::Regex;
 use std::time::Duration;
 
-/// What a Wait/Assert looks at: the current line or the whole screen.
+/// What a Wait/Assert looks at: the current line, the whole screen, or what
+/// the most recent command printed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     Line,
     Screen,
+    Output,
 }
 
 impl Scope {
@@ -31,13 +32,7 @@ impl Scope {
         match self {
             Self::Line => "Line",
             Self::Screen => "Screen",
-        }
-    }
-
-    pub fn text(&self, term: &Term) -> String {
-        match self {
-            Self::Line => term.current_line(),
-            Self::Screen => term.text(),
+            Self::Output => "Output",
         }
     }
 }
@@ -118,6 +113,7 @@ fn resolve_one(cmd: &Command) -> Result<Resolved, String> {
             };
             let scope = match scope_str {
                 "Screen" => Scope::Screen,
+                "Output" => Scope::Output,
                 _ => Scope::Line,
             };
             let regex = match pattern {

@@ -64,6 +64,8 @@ accept repeat counts. Patterns are strings in Rust regex syntax, not JavaScript
 RegExp objects; inline flags such as `(?i)` are supported by the Rust engine.
 A wait with a pattern defaults to full-screen matching; omitting it waits for
 the prompt on the current line. Assertions default to an immediate check.
+`{ scope: "output" }` matches only what the most recent shell command printed,
+without the echoed command or earlier output.
 
 Session command failures throw `VhsError`; `detail` includes the failure screen
 where available. They leave the session usable unless `strict: true`, the shell
@@ -98,7 +100,7 @@ The package is ESM. Import it from TypeScript/JavaScript in Node; CommonJS calle
 can use dynamic `import()`. The `render` result lists absolute output paths; a
 failed render throws and may have written partial artifacts.
 
-Screen assertions include echoed input and earlier output. Use anchored output
-lines or computed markers, and clear stale output when necessary. Session/tape
-success does not check each shell command's exit status; use `exec`, or print
-and assert on that status explicitly when it matters.
+Screen assertions include echoed input and earlier output. Use
+`{ scope: "output" }` to check what a command printed. Session/tape
+success does not check each shell command's exit status; use `exec`, or
+print and assert on that status explicitly when it matters.

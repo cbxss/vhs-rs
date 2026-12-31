@@ -19,8 +19,17 @@ impl Term {
     /// Creates a `cols × rows` terminal with no scrollback (vhs_rs only ever
     /// inspects the visible screen; dropping scrollback keeps memory flat).
     pub fn new(cols: usize, rows: usize) -> Self {
+        Self::with_scrollback(cols, rows, 0)
+    }
+
+    /// As [`Term::new`], keeping up to `lines` that scroll off the top for
+    /// [`Term::all_text`].
+    pub(crate) fn with_scrollback(cols: usize, rows: usize, lines: usize) -> Self {
         Self {
-            vt: Vt::builder().size(cols, rows).scrollback_limit(0).build(),
+            vt: Vt::builder()
+                .size(cols, rows)
+                .scrollback_limit(lines)
+                .build(),
         }
     }
 
@@ -104,6 +113,17 @@ impl Term {
             .vt
             .view()
             .take(rows)
+            .map(|line| line.text().trim_end().to_string())
+            .collect();
+
+        lines.join("\n")
+    }
+
+    /// [`Term::text`], preceded by the lines kept in scrollback.
+    pub(crate) fn all_text(&self) -> String {
+        let lines: Vec<String> = self
+            .vt
+            .lines()
             .map(|line| line.text().trim_end().to_string())
             .collect();
 

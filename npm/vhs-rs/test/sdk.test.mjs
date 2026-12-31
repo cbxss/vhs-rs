@@ -184,6 +184,11 @@ test("live state, FIFO commands, exact text transport, artifacts and replay", as
   await Promise.all([s.type(text), s.press("Enter"), s.waitFor()]);
   await s.assert('quotes " slash \\\\ unicode 雪');
   assert.match((await s.screen()).screen_text, /unicode 雪/);
+  await s.assert("^quotes", { scope: "output" });
+  await assert.rejects(
+    s.assert("printf", { scope: "output" }),
+    (e) => e.reason === "assert_failed" && /^quotes/.test(e.detail.output_text),
+  );
   // Newlines are decoded as text, not additional protocol requests.
   await s.type("echo multi-one\necho multi-two\n");
   await s.waitFor("multi-two");

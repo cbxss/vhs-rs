@@ -114,6 +114,19 @@ fn live_session() {
     let text = content["text"].as_str().unwrap();
     assert!(text.contains("timeout") && text.contains("42"), "{text}");
 
+    // The echoed command is on screen, but isn't its output.
+    let output = |pattern| json!({"pattern": pattern, "scope": "output", "timeout_ms": 50});
+    c.ok("terminal_wait", output("^12 60\n42$"));
+    assert!(c.tool("terminal_wait", output("stty")).0);
+    let (is_error, content) = c.tool("terminal_wait", json!({"scope": "output"}));
+    assert!(
+        is_error
+            && content["text"]
+                .as_str()
+                .unwrap()
+                .contains("needs a pattern")
+    );
+
     let (is_error, image) = c.tool("terminal_screenshot", json!({"path": "shot.png"}));
     assert!(!is_error);
     assert_eq!(image["mimeType"], "image/png");
