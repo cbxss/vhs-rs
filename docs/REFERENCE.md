@@ -55,7 +55,8 @@ Details an agent can rely on:
   report and failure forensics. Prefer this over killing the process.
 - On a failed Wait/Assert, `detail.screen_text` is always the **full**
   screen; Line-scoped checks also carry `detail.line_text`, the single line
-  the regex ran against.
+  the regex ran against, and Output-scoped checks carry `detail.output_text`,
+  the last 200 lines of what the command printed (`null` if none had started).
 - `Screen` is the cheap readback command: it drains the PTY and returns
   `{screen_text, cursor:{col,row,visible}}` in that command's `detail`.
 - Tapes read from stdin (`vhs-rs run -`) name their forensics
@@ -229,7 +230,7 @@ following reference describes vhs-rs's supported commands and limits.
 
 `Type`, every key (`Enter`, `Tab`, `Backspace`, arrows, `PageUp`/`PageDown`,
 `Home`/`End`, …) with `[@speed] [count]`, chords (`Ctrl+Shift+O`, `Alt+.`),
-`Sleep`, `Wait[+Line|+Screen][@timeout] [/re/]`, `Screen`, `Screenshot`,
+`Sleep`, `Wait[+Line|+Screen|+Output][@timeout] [/re/]`, `Screen`, `Screenshot`,
 `Hide`/`Show`, `Require`, `Env`, `Source`, `Copy`/`Paste`,
 `Output .gif/.mp4/.webm/.png/.txt/.ascii/.test/.cast/.jsonl` or a directory
 such as `frames/`, and `Set` for the full VHS
@@ -240,12 +241,35 @@ behave.
 
 | command | what it does |
 | --- | --- |
-| `Assert[+Screen\|+Line][@timeout] /re/` | fail the run (exit 1) if the pattern isn't on screen; with `@timeout` it retries until the deadline |
+| `Assert[+Screen\|+Line\|+Output][@timeout] /re/` | fail the run (exit 1) if the pattern isn't on screen; with `@timeout` it retries until the deadline |
 | `Capture x.txt` | dump the screen as plain text, right now |
 | `Screen` | return the current screen text and cursor in JSON command detail |
 | `Output x.jsonl` | native vhs-rs timeline for later `render` |
 | `Output x.cast` | asciicast v3 event log ([asciinema](https://asciinema.org) format) |
 | `Output x.png` | final frame as a PNG |
+
+### Checking one command's output
+
+`Assert+Output /re/` and `Wait+Output /re/` see only what the most recent shell
+command printed. The command line you typed, the prompts and everything printed
+earlier are left out.
+
+- The text reads as it would on screen, so a progress bar shows its last state,
+  and lines wrap at the terminal's width. Up to 10,000 lines that scrolled off
+  the screen are included. Blank lines at either end are dropped, so `/^ok$/`
+  matches a command that printed only `ok`.
+- After `Enter`, nothing matches until the new command starts. If the line runs
+  nothing, because it was empty or had a syntax error, there is no output to
+  match.
+- Put a `Wait` between commands. A line typed while a command is still running
+  counts as input to that command, and is part of its output if it is echoed.
+- Inside a program such as `python3`, the output is everything that program has
+  printed since it started, including what you type into it.
+- With `vhs-rs exec`, the output is everything the program has printed.
+- In a shell session it works in `bash`, `zsh` and `fish`, which vhs-rs sets up to report where
+  commands start. In other shells it is a runtime error. Don't replace
+  `PROMPT_COMMAND` or `PS0` in bash, or `PS1` or `PS2` in zsh: they carry those
+  reports. Changing `PS1` in bash is fine.
 
 ### Different or dropped
 

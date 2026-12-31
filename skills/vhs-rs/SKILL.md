@@ -36,7 +36,8 @@ Sleep 1s
 
 ## Get assertions right
 
-- Patterns match all visible text, **including the command you typed**. `Assert /hello/` passes on `echo hello` even if nothing ran. Anchor to an output line, `/(?m)^hello$/`, or assert on a computed value.
+- Patterns match all visible text, **including the command you typed**. `Assert /hello/` passes on `echo hello` even if nothing ran. Use `Assert+Output /hello/`, which sees only what the most recent command printed.
+- `Wait+Output@60s /PASS:/` waits for a command to print something. Follow it with a plain `Wait` before typing the next command.
 - A failing command doesn't fail the tape. To check one program's exit status, use `vhs-rs exec --json -o out.gif -- program args` and read `process.exit_code` or `process.signal`; `--tape` sends it keys. In a shell session, type `cmd; echo "status:$?"` and assert `/(?m)^status:0$/`.
 - Never use `Sleep` to wait for something to finish. Use `Wait`.
 

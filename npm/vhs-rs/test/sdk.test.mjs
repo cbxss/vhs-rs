@@ -19,9 +19,8 @@ if (!consumerRoot)
   );
 const root = await realpath(consumerRoot);
 const dist = join(root, "node_modules/@cbxss/vhs-rs/dist");
-const { run, runFile, check, createSession, render, VhsError } = await import(
-  pathToFileURL(join(dist, "index.js"))
-);
+const { run, runFile, exec, check, createSession, render, VhsError } =
+  await import(pathToFileURL(join(dist, "index.js")));
 const { resolveBinary, version } = await import(
   pathToFileURL(join(dist, "binary.js"))
 );
@@ -118,6 +117,42 @@ test("batch, file paths, cwd, env, check and all structured failure codes", asyn
   assert.equal(timeout.failure.reason, "run_timeout");
 });
 
+test("exec returns the program's own exit code or signal", async (t) => {
+  const cwd = await scratch(t);
+  const failed = await exec(["sh", "-c", 'exit "$1"', "sh", "42"], { cwd });
+  assert.equal(failed.status, "command_failed");
+  assert.equal(failed.exit_code, 5);
+  assert.deepEqual(failed.process, {
+    argv: ["sh", "-c", 'exit "$1"', "sh", "42"],
+    status: "exited",
+    exit_code: 42,
+  });
+  const killed = await exec(["sh", "-c", "kill -9 $$"], { cwd });
+  assert.equal(killed.process.status, "signaled");
+  assert.equal(killed.process.signal_name, "SIGKILL");
+
+  const driven = await exec(["sh", "-c", 'read n; echo "bye $n $V"'], {
+    cwd,
+    env: { V: "env" },
+    tape: 'Type "bob"\nEnter\nWait+Screen /bye bob env/\n',
+    outputs: ["demo.gif", "-dash.txt"],
+    record: "demo.jsonl",
+  });
+  assert.equal(driven.status, "success");
+  assert.equal(driven.process.exit_code, 0);
+  assert.ok((await stat(join(cwd, "demo.gif"))).size > 0);
+  assert.match(await readFile(join(cwd, "-dash.txt"), "utf8"), /bye bob env/);
+  assert.match(await readFile(join(cwd, "demo.jsonl"), "utf8"), /bye bob/);
+
+  const slow = await exec(["sleep", "30"], { cwd, timeoutMs: 200 });
+  assert.equal(slow.failure.reason, "run_timeout");
+  assert.equal(slow.process.status, "unfinished");
+  const missing = await exec(["no-such-program-vhs-rs"], { cwd });
+  assert.equal(missing.status, "runtime_error");
+  assert.equal(missing.process, undefined);
+  await assert.rejects(exec([]), reason("invalid_argument"));
+});
+
 test("columns and rows set the exact terminal size", async (t) => {
   const cwd = await scratch(t);
   const s = await session(t, {
@@ -149,6 +184,11 @@ test("live state, FIFO commands, exact text transport, artifacts and replay", as
   await Promise.all([s.type(text), s.press("Enter"), s.waitFor()]);
   await s.assert('quotes " slash \\\\ unicode 雪');
   assert.match((await s.screen()).screen_text, /unicode 雪/);
+  await s.assert("^quotes", { scope: "output" });
+  await assert.rejects(
+    s.assert("printf", { scope: "output" }),
+    (e) => e.reason === "assert_failed" && /^quotes/.test(e.detail.output_text),
+  );
   // Newlines are decoded as text, not additional protocol requests.
   await s.type("echo multi-one\necho multi-two\n");
   await s.waitFor("multi-two");

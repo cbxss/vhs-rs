@@ -44,7 +44,8 @@ Operations:
 
 Fields are validated before execution; unknown fields/operations are errors.
 Text and paths are JSON strings, not tape source. Match patterns use Rust regex
-syntax. Scope is `line` or `screen`; waits without a pattern default to the
+syntax. Scope is `line`, `screen` or `output` (what the most recent shell command
+printed; needs a pattern); waits without a pattern default to the
 current line/default prompt, other matches default to screen. Durations are
 unsigned 32-bit integer milliseconds. Configuration must precede actions;
 width/height are 200–4096 canvas pixels; columns (10–500) and rows (2–200) replace them. Font size is 8–128, theme a built-in name.

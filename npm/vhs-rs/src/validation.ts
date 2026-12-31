@@ -18,6 +18,7 @@ export function report(value: unknown): RunReport {
     parse_error: 2,
     wait_timeout: 3,
     runtime_error: 4,
+    command_failed: 5,
   };
   if (
     !object(value) ||

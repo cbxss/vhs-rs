@@ -4,6 +4,7 @@ import { checkResult, parse, report } from "./validation.js";
 import { VhsError } from "./errors.js";
 import type {
   CheckResult,
+  ExecOptions,
   ProcessOptions,
   RenderOptions,
   RunFileOptions,
@@ -15,8 +16,8 @@ export * from "./types.js";
 export { VhsError } from "./errors.js";
 export { createSession, Session } from "./session.js";
 
-function runArgs(options: RunFileOptions): string[] {
-  const args = ["run", "--json", "--quiet"];
+function runArgs(options: RunFileOptions, command = "run"): string[] {
+  const args = [command, "--json", "--quiet"];
   if (options.timeoutMs !== undefined)
     args.push("--timeout", milliseconds(options.timeoutMs));
   if (options.record !== undefined) args.push("--record", options.record);
@@ -48,6 +49,28 @@ export async function runFile(
   if (typeof path !== "string" || !path.length)
     throw new VhsError("path must be a nonempty string", "invalid_argument");
   return runResult([...runArgs(options), "--", path], options);
+}
+/**
+ * Runs a program in a terminal, without a shell, until it exits. Its exit code
+ * or signal is in the report's `process`; a failing program doesn't throw.
+ */
+export async function exec(
+  command: string[],
+  options: ExecOptions = {},
+): Promise<RunReport> {
+  if (
+    !Array.isArray(command) ||
+    !command.length ||
+    !command.every((arg) => typeof arg === "string")
+  )
+    throw new VhsError(
+      "command must be a nonempty array of strings",
+      "invalid_argument",
+    );
+  const args = runArgs(options, "exec");
+  for (const path of options.outputs ?? []) args.push(`--output=${path}`);
+  if (options.tape !== undefined) args.push("--tape", "-");
+  return runResult([...args, "--", ...command], options, options.tape);
 }
 export async function check(
   options: { tape: string } & ProcessOptions,
