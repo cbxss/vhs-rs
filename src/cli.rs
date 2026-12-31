@@ -14,6 +14,7 @@ use crate::cmd_render::RenderRequest;
 use crate::command::Command;
 use crate::error::{ExitKind, ParseError, errors_json, render_parse_errors};
 use crate::record::RecordRequest;
+use crate::redact::{RedactArgs, Redactor};
 use crate::repl::ReplRequest;
 use crate::report::ReportBuilder;
 
@@ -68,7 +69,7 @@ enum Cmd {
 
     /// Serve a live terminal to AI agents over the Model Context Protocol
     /// (stdio)
-    Mcp,
+    Mcp(RedactArgs),
 
     /// Drive a persistent PTY with one tape-language line at a time
     #[command(after_help = EXIT_CODES_HELP)]
@@ -103,6 +104,9 @@ struct RunArgs {
     /// render it later with `vhs-rs render`)
     #[arg(long, value_name = "PATH")]
     record: Option<String>,
+
+    #[command(flatten)]
+    redact: RedactArgs,
 }
 
 pub(crate) fn parse_timeout(s: &str) -> Result<Duration, String> {
@@ -136,7 +140,7 @@ pub fn main() -> i32 {
         Some(Cmd::Check(args)) => check(args),
         Some(Cmd::Record(req)) => crate::record::record(&req),
         Some(Cmd::New(args)) => new_tape(&args.path),
-        Some(Cmd::Mcp) => crate::repl::mcp::serve(),
+        Some(Cmd::Mcp(redact)) => crate::repl::mcp::serve(&redact),
         Some(Cmd::Render(req)) => crate::cmd_render::render(&req),
         Some(Cmd::Repl(req)) => crate::repl::repl(&req),
         None => run(cli.run),
@@ -187,13 +191,21 @@ fn read_tape(path: &str) -> Result<String, String> {
 /// Run-report JSON for a run that never started (unreadable tape, parse
 /// errors): same shape as a real report — `status`, `exit_code`, `failure` —
 /// plus a top-level `errors` array with the per-error diagnostics.
-fn run_error_json(tape: &str, exit: ExitKind, message: &str, errors: &[ParseError]) -> String {
+fn run_error_json(
+    tape: &str,
+    exit: ExitKind,
+    message: &str,
+    errors: &[ParseError],
+    redactor: &Redactor,
+) -> String {
     let mut builder = ReportBuilder::new(tape);
+    builder.set_redactor(redactor.clone());
     builder.set_failure(None, exit.reason(), message);
     let report = builder.finish(exit);
     let mut v = serde_json::to_value(&report).expect("reports always serialize");
     if !errors.is_empty() {
         v["errors"] = errors_json(errors);
+        redactor.json(&mut v["errors"]);
     }
     format!("{v:#}")
 }
@@ -207,6 +219,7 @@ fn load_and_parse(
     cmd: &str,
     tape: Option<&str>,
     json: bool,
+    redactor: &Redactor,
 ) -> Result<(String, Vec<Command>), i32> {
     let Some(path) = tape else {
         eprintln!("vhs-rs: no tape given; usage: vhs_rs {cmd} <tape|-> (see --help)");
@@ -217,7 +230,10 @@ fn load_and_parse(
         Ok(t) => t,
         Err(msg) => {
             if json && cmd == "run" {
-                println!("{}", run_error_json(path, ExitKind::Runtime, &msg, &[]));
+                println!(
+                    "{}",
+                    run_error_json(path, ExitKind::Runtime, &msg, &[], redactor)
+                );
             } else if json {
                 println!(
                     "{}",
@@ -227,7 +243,7 @@ fn load_and_parse(
                     })
                 );
             }
-            eprintln!("{msg}");
+            eprintln!("{}", redactor.text(&msg));
             return Err(ExitKind::Runtime as i32);
         }
     };
@@ -240,7 +256,7 @@ fn load_and_parse(
         let message = format!("{} parse error(s)", errors.len());
         println!(
             "{}",
-            run_error_json(path, ExitKind::Parse, &message, &errors)
+            run_error_json(path, ExitKind::Parse, &message, &errors, redactor)
         );
     } else if json {
         println!(
@@ -250,13 +266,29 @@ fn load_and_parse(
             })
         );
     } else {
-        eprintln!("{}", render_parse_errors(&tape_src, &errors));
+        let errors = render_parse_errors(&tape_src, &errors);
+        eprintln!("{}", redactor.text(&errors));
     }
     Err(ExitKind::Parse as i32)
 }
 
 fn run(args: RunArgs) -> i32 {
-    let (path, commands) = match load_and_parse("run", args.tape.as_deref(), args.json) {
+    let redactor = match args.redact.load() {
+        Ok(redactor) => redactor,
+        Err(msg) => {
+            if args.json {
+                let tape = args.tape.as_deref().unwrap_or_default();
+                let none = Redactor::default();
+                println!(
+                    "{}",
+                    run_error_json(tape, ExitKind::Parse, &msg, &[], &none)
+                );
+            }
+            eprintln!("vhs-rs: {msg}");
+            return ExitKind::Parse as i32;
+        }
+    };
+    let (path, commands) = match load_and_parse("run", args.tape.as_deref(), args.json, &redactor) {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
@@ -268,11 +300,17 @@ fn run(args: RunArgs) -> i32 {
         args.quiet,
         args.timeout,
         args.record.as_deref(),
+        &redactor,
     )
 }
 
 fn check(args: CheckArgs) -> i32 {
-    let (_, commands) = match load_and_parse("check", args.tape.as_deref(), args.json) {
+    let (_, commands) = match load_and_parse(
+        "check",
+        args.tape.as_deref(),
+        args.json,
+        &Redactor::default(),
+    ) {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };

@@ -18,6 +18,7 @@ use crate::cli::parse_timeout;
 use crate::encode::{cast, png, txt};
 use crate::error::ExitKind;
 use crate::evaluator::{require_ffmpeg, warn_missing_font};
+use crate::redact::RedactArgs;
 use crate::render::{RenderOptions, Renderer};
 use crate::replay::{self, ReplaySpec};
 use crate::snapshot::{SessionEvent, SessionEventKind};
@@ -61,6 +62,9 @@ pub struct RenderRequest {
     #[arg(long)]
     pub font_size: Option<f32>,
 
+    #[command(flatten)]
+    pub redact: RedactArgs,
+
     /// Suppress warnings and progress output (errors are still printed)
     #[arg(long)]
     pub quiet: bool,
@@ -70,6 +74,13 @@ pub struct RenderRequest {
 /// input/usage, 4 output write failure).
 pub fn render(req: &RenderRequest) -> i32 {
     // Validate the request before doing any work.
+    let redactor = match req.redact.load() {
+        Ok(redactor) => redactor,
+        Err(msg) => {
+            eprintln!("vhs-rs: {msg}");
+            return ExitKind::Parse as i32;
+        }
+    };
     for out in &req.outputs {
         if let Err((kind, msg)) = check_output(out) {
             eprintln!("vhs-rs: {msg}");
@@ -99,6 +110,10 @@ pub fn render(req: &RenderRequest) -> i32 {
             eprintln!("vhs-rs: warning: {}: {w}", req.input);
         }
     }
+
+    let (cols, rows) = (loaded.header.cols, loaded.header.rows);
+    loaded.events = redactor.events(loaded.events, cols, rows);
+    loaded.header.shell = redactor.text(&loaded.header.shell);
 
     // Apply overrides.
     if let Some(t) = theme_override {

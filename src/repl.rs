@@ -17,6 +17,7 @@ use crate::evaluator::{
     self, Engine, EngineSpec, Settings, StepFailure, check_require, with_deadline,
 };
 use crate::parser::{is_runtime_setting, starts_commands};
+use crate::redact::{RedactArgs, Redactor};
 use crate::report::{CommandStatus, ReportBuilder};
 use crate::resolve::{Resolved, resolve_commands};
 use crate::token::TokenType;
@@ -48,19 +49,29 @@ pub struct ReplRequest {
     /// Stream the session to a .jsonl timeline as it runs
     #[arg(long, value_name = "PATH")]
     pub record: Option<String>,
+
+    #[command(flatten)]
+    pub redact: RedactArgs,
 }
 
 /// Runs the repl and returns the process exit code.
 pub fn repl(req: &ReplRequest) -> i32 {
+    let redactor = match req.redact.load() {
+        Ok(redactor) => redactor,
+        Err(msg) => {
+            eprintln!("vhs-rs: {msg}");
+            return ExitKind::Parse as i32;
+        }
+    };
     let rt = match evaluator::runtime() {
         Ok(rt) => rt,
         Err(code) => return code,
     };
 
     if req.json_input {
-        rt.block_on(protocol::run(req))
+        rt.block_on(protocol::run(req, redactor))
     } else {
-        rt.block_on(repl_inner(req))
+        rt.block_on(repl_inner(req, redactor))
     }
 }
 
@@ -74,23 +85,34 @@ struct ReplState<'a> {
     strict: bool,
     quiet: bool,
     record: Option<&'a str>,
+    redactor: Redactor,
     exit: ExitKind,
 }
 
 impl<'a> ReplState<'a> {
-    fn new(strict: bool, quiet: bool, record: Option<&'a str>) -> Self {
+    fn new(strict: bool, quiet: bool, record: Option<&'a str>, redactor: Redactor) -> Self {
+        let mut report = ReportBuilder::new(TAPE_NAME);
+        report.set_redactor(redactor.clone());
         Self {
-            settings: Settings::default(),
+            settings: Settings::new(redactor.clone()),
             spawn_env: Vec::new(),
             outputs: Vec::new(),
             engine: None,
-            report: ReportBuilder::new(TAPE_NAME),
+            report,
             next_index: 0,
             strict,
             quiet,
             record,
+            redactor,
             exit: ExitKind::Success,
         }
+    }
+
+    /// Writes one response, redacted; `false` when that failed.
+    fn send(&self, out: &mut impl Write, value: &serde_json::Value) -> bool {
+        let mut value = value.clone();
+        self.redactor.json(&mut value);
+        write_json_line(out, &value)
     }
 
     /// Ends the session with a runtime failure.
@@ -116,7 +138,7 @@ enum Next {
     Signal(&'static str),
 }
 
-async fn repl_inner(req: &ReplRequest) -> i32 {
+async fn repl_inner(req: &ReplRequest, redactor: Redactor) -> i32 {
     let mut out = std::io::stdout().lock();
     if !write_json_line(
         &mut out,
@@ -125,7 +147,7 @@ async fn repl_inner(req: &ReplRequest) -> i32 {
         return ExitKind::Runtime as i32;
     }
 
-    let mut state = ReplState::new(req.strict, req.quiet, req.record.as_deref());
+    let mut state = ReplState::new(req.strict, req.quiet, req.record.as_deref(), redactor);
     let mut lines = stdin_lines();
     let deadline = req.timeout.map(|d| tokio::time::Instant::now() + d);
     let mut input_line = 0usize;
@@ -229,7 +251,7 @@ async fn handle_input_line(
 ) -> bool {
     let (commands, errors) = crate::parse_tape(line);
     if !errors.is_empty() {
-        return write_json_line(
+        return state.send(
             out,
             &serde_json::json!({
                 "kind": "parse_error",
@@ -239,7 +261,7 @@ async fn handle_input_line(
         );
     }
     if commands.is_empty() {
-        return write_json_line(
+        return state.send(
             out,
             &serde_json::json!({"kind": "empty", "input_line": input_line}),
         );
@@ -249,7 +271,7 @@ async fn handle_input_line(
         Ok(resolved) => resolved,
         Err(msg) => {
             state.stop(ExitKind::Runtime.reason(), msg.clone());
-            return write_json_line(
+            return state.send(
                 out,
                 &serde_json::json!({
                     "kind": "runtime_error",
@@ -284,7 +306,7 @@ fn write_skipped_commands(
         state
             .report
             .record(index, cmd, CommandStatus::Skipped, Duration::ZERO, None);
-        if !write_json_line(
+        if !state.send(
             out,
             &command_response(
                 index,
@@ -423,7 +445,7 @@ async fn ensure_engine(state: &mut ReplState<'_>, out: &mut impl Write) -> Resul
     engine.initial_prompt_wait().await?;
 
     let (cols, rows, shell) = engine.term_info();
-    if !write_json_line(
+    if !state.send(
         out,
         &serde_json::json!({"kind": "term", "cols": cols, "rows": rows, "shell": shell}),
     ) {
@@ -467,7 +489,7 @@ async fn write_result(
     }
 
     let response = command_response(index, input_line, cmd, status, elapsed, detail, failure);
-    write_json_line(out, &response)
+    state.send(out, &response)
 }
 
 fn command_response(

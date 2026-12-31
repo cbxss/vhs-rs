@@ -40,6 +40,10 @@ Sleep 1s
 - A failing command doesn't fail the tape. To check an exit status, type `cmd; echo "status:$?"` and assert `/(?m)^status:0$/`.
 - Never use `Sleep` to wait for something to finish. Use `Wait`.
 
+## Keep secrets out of what you share
+
+Pass `--redact-env NAME` for each environment variable whose value could appear, and `--redact TEXT` for other strings such as a home directory. They are masked in every file and in the report. To mask a recording you already have, use `vhs-rs render old.jsonl --redact-env NAME -o clean.gif`.
+
 ## Read the result
 
 `run --json` prints one object. Check `exit_code`: 0 passed, 1 assertion failed, 2 tape syntax error, 3 wait timed out, 4 runtime error. On failure, `failure.command_index` names the command, that command's `detail.screen_text` is exactly what was on screen, and `<name>.failure.png` is a picture of it. Read the screen text before changing the tape.

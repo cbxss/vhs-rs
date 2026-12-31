@@ -12,13 +12,14 @@ use crate::encode::{cast, png, txt, video};
 use crate::error::ExitKind;
 use crate::keys;
 use crate::parser::{is_runtime_setting, starts_commands};
+use crate::redact::Redactor;
 use crate::render::{MarginFill, RenderOptions, Renderer};
 use crate::replay::{self, ReplaySpec};
 use crate::report::{ArtifactKind, CommandStatus, ReportBuilder};
 use crate::resolve::{Resolved, Scope, resolve_commands};
 use crate::respond::MOUSE_MODES;
 use crate::session::Session;
-use crate::term::Term;
+use crate::snapshot::GridSnapshot;
 use crate::theme::{self, Rgb, Theme};
 use crate::timeline::{CommandMarker, TIMELINE_VERSION, TimelineHeader, TimelineWriter};
 use crate::token::TokenType;
@@ -41,6 +42,17 @@ pub(crate) struct Settings {
     loop_offset: Option<f64>,
     render: RenderOptions,
     theme: Theme,
+    /// Not a `Set` option: it comes from the command line or environment.
+    pub(crate) redactor: Redactor,
+}
+
+impl Settings {
+    pub(crate) fn new(redactor: Redactor) -> Self {
+        Self {
+            redactor,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Settings {
@@ -56,6 +68,7 @@ impl Default for Settings {
             loop_offset: None,
             render: RenderOptions::default(),
             theme: theme::default_theme(),
+            redactor: Redactor::default(),
         }
     }
 }
@@ -121,6 +134,7 @@ pub fn run(
     quiet: bool,
     timeout: Option<Duration>,
     record: Option<&str>,
+    redactor: &Redactor,
 ) -> i32 {
     let rt = match runtime() {
         Ok(rt) => rt,
@@ -128,9 +142,19 @@ pub fn run(
     };
 
     let mut report = ReportBuilder::new(tape_name);
+    report.set_redactor(redactor.clone());
+    let settings = Settings::new(redactor.clone());
     let outcome = rt.block_on(async {
         let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
-        let fut = run_inner(tape_name, commands, &mut report, quiet, deadline, record);
+        let fut = run_inner(
+            tape_name,
+            commands,
+            settings,
+            &mut report,
+            quiet,
+            deadline,
+            record,
+        );
         let (Ok(mut sigterm), Ok(mut sigint)) = (
             signal(SignalKind::terminate()),
             signal(SignalKind::interrupt()),
@@ -185,6 +209,7 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime, i32> {
 async fn run_inner(
     tape_name: &str,
     commands: &[Command],
+    mut settings: Settings,
     report: &mut ReportBuilder,
     quiet: bool,
     deadline: Option<tokio::time::Instant>,
@@ -202,7 +227,6 @@ async fn run_inner(
     };
 
     // ---- Settings pre-pass: everything before the first action command.
-    let mut settings = Settings::default();
     let mut spawn_env: Vec<(String, String)> = Vec::new();
     let mut outputs: Vec<(String, String)> = Vec::new(); // (ext, path)
     let mut started = false;
@@ -391,12 +415,14 @@ impl Engine {
         let mut session = Session::spawn(&argv, &env, cols, rows)
             .map_err(|e| format!("failed to spawn {argv:?}: {e}"))?;
         session.set_theme(initial_theme.clone());
+        session.set_redactor(settings.redactor.clone());
         report.set_term(cols, rows, settings.shell.clone());
 
         // One owner for artifact bookkeeping: planned golden targets,
         // written artifacts (drained into the report at the end), collision
         // warnings, and forensics naming.
-        let registry = ArtifactRegistry::new(outputs, tape_name, quiet);
+        let mut registry = ArtifactRegistry::new(outputs, tape_name, quiet);
+        registry.redactor = settings.redactor.clone();
 
         // Streaming timeline recorders: every `Output x.jsonl` target plus
         // `--record`. Created (header written) before anything runs, so even
@@ -456,6 +482,7 @@ impl Engine {
             Err(e) => format!("initial prompt wait failed: {e}"),
         };
         if !self.quiet {
+            let warning = self.settings.redactor.text(&warning);
             eprintln!("vhs-rs: warning: {warning}; continuing");
         }
         Ok(())
@@ -575,18 +602,22 @@ impl Engine {
                         Ok(Some(match_detail(scope, regex, Some(started.elapsed()))))
                     }
                     WaitOutcome::TimedOut => {
+                        let screen = session.screen();
                         let message = format!(
                             "timeout waiting for /{}/ to match {}; last value was: {}",
                             regex.as_str(),
                             scope.name(),
-                            scope.text(session.term()).lines().last().unwrap_or("")
+                            match scope {
+                                Scope::Line => screen.line(screen.cursor.row),
+                                Scope::Screen => screen.text().lines().last().unwrap_or("").into(),
+                            }
                         );
                         Err(match_failure(
                             ExitKind::WaitTimeout,
                             None,
                             scope,
                             regex,
-                            session.term(),
+                            &screen,
                             message,
                         ))
                     }
@@ -601,7 +632,7 @@ impl Engine {
                             Some("child_exited"),
                             scope,
                             regex,
-                            session.term(),
+                            &session.screen(),
                             message,
                         ))
                     }
@@ -653,7 +684,7 @@ impl Engine {
                         None,
                         scope,
                         regex,
-                        session.term(),
+                        &session.screen(),
                         message,
                     ))
                 }
@@ -661,7 +692,7 @@ impl Engine {
 
             (Screenshot, Resolved::PathCommand { path }) => {
                 let _ = session.drain();
-                let snap = session.term().snapshot();
+                let snap = session.screen();
                 let canvas = renderer.render(&snap);
                 png::write_png(Path::new(path), canvas)
                     .map_err(|e| StepFailure::runtime(format!("screenshot {path}: {e}")))?;
@@ -674,11 +705,12 @@ impl Engine {
                 if registry.is_golden_target(&txt_str) {
                     if !quiet {
                         eprintln!(
-                            "vhs-rs: warning: screenshot text sibling {txt_str} collides with an Output golden target; skipped"
+                            "vhs-rs: warning: screenshot text sibling {} collides with an Output golden target; skipped",
+                            settings.redactor.text(&txt_str)
                         );
                     }
                 } else {
-                    txt::write_capture(&txt_path, &session.term().text()).map_err(|e| {
+                    txt::write_capture(&txt_path, &snap.text()).map_err(|e| {
                         StepFailure::runtime(format!("screenshot text sibling: {e}"))
                     })?;
                     registry.record(txt_str, ArtifactKind::Text, Some(index));
@@ -688,7 +720,7 @@ impl Engine {
 
             (Capture, Resolved::PathCommand { path }) => {
                 let _ = session.drain();
-                txt::write_capture(Path::new(path), &session.term().text())
+                txt::write_capture(Path::new(path), &session.screen().text())
                     .map_err(|e| StepFailure::runtime(format!("capture {path}: {e}")))?;
                 registry.record(path.clone(), ArtifactKind::Text, Some(index));
                 Ok(Some(serde_json::json!({"path": path})))
@@ -696,7 +728,7 @@ impl Engine {
 
             (Screen, _) => {
                 let _ = session.drain();
-                Ok(Some(screen_detail(session.term())))
+                Ok(Some(screen_detail(&session.screen())))
             }
 
             (Hide, _) => {
@@ -765,7 +797,7 @@ impl Engine {
         let marker = CommandMarker {
             index,
             line: cmd.token.line,
-            command: cmd.to_string(),
+            command: self.settings.redactor.text(&cmd.to_string()),
             status: if ok { "ok" } else { "failed" }.into(),
             elapsed_ms: elapsed.as_millis() as u64,
         };
@@ -788,7 +820,7 @@ impl Engine {
             Duration::from_millis(250),
         )
         .await;
-        self.golden.record(&self.session.term().text());
+        self.golden.record(&self.session.screen().text());
     }
 
     /// Waits briefly for output to stop changing.
@@ -805,24 +837,24 @@ impl Engine {
     /// The current screen text and cursor, as in `Screen` command detail.
     pub(crate) fn screen(&mut self) -> serde_json::Value {
         let _ = self.session.drain();
-        screen_detail(self.session.term())
+        screen_detail(&self.session.screen())
     }
 
     /// The current screen as PNG bytes.
     pub(crate) fn screenshot_png(&mut self) -> Vec<u8> {
         let _ = self.session.drain();
-        png::png_bytes(self.renderer.render(&self.session.term().snapshot()))
+        png::png_bytes(self.renderer.render(&self.session.screen()))
     }
 
     /// Failure forensics: dump exactly what the terminal showed.
     pub(crate) fn write_forensics(&mut self) {
         let _ = self.session.drain();
         let (text_path, png_path) = self.registry.forensics_paths();
-        if txt::write_capture(&text_path, &self.session.term().text()).is_ok() {
+        if txt::write_capture(&text_path, &self.session.screen().text()).is_ok() {
             self.registry
                 .record(text_path.to_string_lossy(), ArtifactKind::FailureText, None);
         }
-        let canvas = self.renderer.render(&self.session.term().snapshot());
+        let canvas = self.renderer.render(&self.session.screen());
         if png::write_png(&png_path, canvas).is_ok() {
             self.registry
                 .record(png_path.to_string_lossy(), ArtifactKind::FailurePng, None);
@@ -855,7 +887,7 @@ impl Engine {
                     .save(Path::new(path))
                     .map(|_| ArtifactKind::Golden),
                 ".png" => {
-                    let canvas = self.renderer.render(&self.session.term().snapshot());
+                    let canvas = self.renderer.render(&self.session.screen());
                     png::write_png(Path::new(path), canvas).map(|_| ArtifactKind::Png)
                 }
                 ".gif" | ".mp4" | ".webm" | "/" => {
@@ -893,7 +925,7 @@ impl Engine {
                     &cast::CastMeta {
                         cols: self.cols,
                         rows: self.rows,
-                        command: Some(self.settings.shell.clone()),
+                        command: Some(self.settings.redactor.text(&self.settings.shell)),
                         title: None,
                         env: vec![("TERM".into(), "xterm-256color".into())],
                     },
@@ -984,8 +1016,8 @@ fn timeline_header(
         version: TIMELINE_VERSION,
         cols,
         rows,
-        shell: settings.shell.clone(),
-        tape: Some(tape_name.to_string()),
+        shell: settings.redactor.text(&settings.shell),
+        tape: Some(settings.redactor.text(tape_name)),
         theme: initial_theme.clone(),
         render: settings.render.clone(),
         cursor_blink: settings.cursor_blink,
@@ -1106,10 +1138,10 @@ impl Recorder {
 
 // ---- Wait/Assert machinery --------------------------------------------------
 
-fn screen_detail(term: &Term) -> serde_json::Value {
-    let cursor = term.cursor();
+fn screen_detail(screen: &GridSnapshot) -> serde_json::Value {
+    let cursor = screen.cursor;
     serde_json::json!({
-        "screen_text": term.text(),
+        "screen_text": screen.text(),
         "cursor": {
             "col": cursor.col,
             "row": cursor.row,
@@ -1138,15 +1170,15 @@ fn match_failure(
     reason: Option<&'static str>,
     scope: Scope,
     regex: &Regex,
-    term: &Term,
+    screen: &GridSnapshot,
     message: String,
 ) -> StepFailure {
     let mut detail = serde_json::json!({
         "scope": scope.name(), "regex": regex.as_str(),
-        "matched": false, "screen_text": term.text(),
+        "matched": false, "screen_text": screen.text(),
     });
     if scope == Scope::Line {
-        detail["line_text"] = term.current_line().into();
+        detail["line_text"] = screen.line(screen.cursor.row).into();
     }
     StepFailure::new(exit, reason, message, Some(detail))
 }
@@ -1237,9 +1269,10 @@ async fn settle(session: &mut Session, d: Duration) {
 
 pub(crate) fn apply_setting(settings: &mut Settings, cmd: &Command, quiet: bool) {
     let v = cmd.args.as_str();
+    let redactor = settings.redactor.clone();
     let warn = |msg: String| {
         if !quiet {
-            eprintln!("vhs-rs: warning: {msg}");
+            eprintln!("vhs-rs: warning: {}", redactor.text(&msg));
         }
     };
     match cmd.options.as_str() {

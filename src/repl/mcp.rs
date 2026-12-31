@@ -6,6 +6,7 @@
 use super::protocol::command_result;
 use super::protocol::request::{Operation, commands};
 use super::*;
+use crate::redact::REDACT_VAR;
 use serde_json::{Value, json};
 
 /// Newest first; an unknown client version is answered with the first.
@@ -45,18 +46,25 @@ impl Reply {
 
 /// Serves until stdin closes or a termination signal arrives; returns the
 /// process exit code.
-pub fn serve() -> i32 {
+pub fn serve(redact: &RedactArgs) -> i32 {
+    let redactor = match redact.load() {
+        Ok(redactor) => redactor,
+        Err(msg) => {
+            eprintln!("vhs-rs: {msg}");
+            return ExitKind::Parse as i32;
+        }
+    };
     let rt = match evaluator::runtime() {
         Ok(rt) => rt,
         Err(code) => return code,
     };
-    let code = rt.block_on(serve_inner());
+    let code = rt.block_on(serve_inner(&redactor));
     // A tape_run child may still be running on the blocking pool.
     rt.shutdown_background();
     code
 }
 
-async fn serve_inner() -> i32 {
+async fn serve_inner(redactor: &Redactor) -> i32 {
     let mut out = std::io::stdout().lock();
     let mut terminal: Option<State> = None;
     let mut lines = stdin_lines();
@@ -85,7 +93,7 @@ async fn serve_inner() -> i32 {
         }
         let response = match serde_json::from_str::<Value>(&line) {
             Ok(message) => tokio::select! {
-                response = handle(&mut terminal, &message) => response,
+                response = handle(&mut terminal, &message, redactor) => response,
                 _ = recv_signal(&mut sigterm) => break,
                 _ = recv_signal(&mut sigint) => break,
             },
@@ -109,7 +117,11 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 }
 
 /// Handles one JSON-RPC message; `None` for notifications and responses.
-async fn handle(terminal: &mut Option<State>, message: &Value) -> Option<Value> {
+async fn handle(
+    terminal: &mut Option<State>,
+    message: &Value,
+    redactor: &Redactor,
+) -> Option<Value> {
     let id = message.get("id").filter(|id| !id.is_null())?.clone();
     let Some(method) = message["method"].as_str() else {
         // A response to a request we never made, or garbage.
@@ -139,9 +151,14 @@ async fn handle(terminal: &mut Option<State>, message: &Value) -> Option<Value> 
                 None | Some(Value::Null) => json!({}),
                 Some(args) => args.clone(),
             };
-            let Some(reply) = call(terminal, name, args).await else {
+            let Some(mut reply) = call(terminal, name, args, redactor).await else {
                 return Some(rpc_error(id, -32602, &format!("unknown tool {name:?}")));
             };
+            for block in &mut reply.content {
+                if let Some(text) = block.get_mut("text") {
+                    redactor.json(text);
+                }
+            }
             json!({"content": reply.content, "isError": reply.is_error})
         }
         _ => {
@@ -243,7 +260,12 @@ fn tools() -> Value {
 }
 
 /// Runs one tool; `None` when there is no such tool.
-async fn call(terminal: &mut Option<State>, name: &str, mut args: Value) -> Option<Reply> {
+async fn call(
+    terminal: &mut Option<State>,
+    name: &str,
+    mut args: Value,
+    redactor: &Redactor,
+) -> Option<Reply> {
     let known = tools()
         .as_array()
         .and_then(|t| t.iter().find(|t| t["name"] == name).cloned())?;
@@ -258,7 +280,7 @@ async fn call(terminal: &mut Option<State>, name: &str, mut args: Value) -> Opti
     }
 
     Some(match name {
-        "terminal_open" => match open(terminal, args).await {
+        "terminal_open" => match open(terminal, args, redactor).await {
             Ok(state) => screen(state, ""),
             Err(reply) => reply,
         },
@@ -266,10 +288,10 @@ async fn call(terminal: &mut Option<State>, name: &str, mut args: Value) -> Opti
             None => Reply::text("No terminal was open."),
             Some(state) => close(state).await,
         },
-        "tape_run" => run_tape(&args).await,
+        "tape_run" => run_tape(&args, redactor).await,
         _ => {
             if terminal.is_none()
-                && let Err(reply) = open(terminal, json!({})).await
+                && let Err(reply) = open(terminal, json!({}), redactor).await
             {
                 return Some(reply);
             }
@@ -297,7 +319,11 @@ async fn call(terminal: &mut Option<State>, name: &str, mut args: Value) -> Opti
     })
 }
 
-async fn open(terminal: &mut Option<State>, args: Value) -> Result<&mut State, Reply> {
+async fn open<'a>(
+    terminal: &'a mut Option<State>,
+    args: Value,
+    redactor: &Redactor,
+) -> Result<&'a mut State, Reply> {
     if let Some(old) = terminal.take() {
         finalize(old).await;
     }
@@ -305,7 +331,7 @@ async fn open(terminal: &mut Option<State>, args: Value) -> Result<&mut State, R
     if let (Some(settings), Value::Object(args)) = (settings.as_object_mut(), args) {
         settings.extend(args);
     }
-    let mut state = State::new(false, true, None);
+    let mut state = State::new(false, true, None, redactor.clone());
     run(&mut state, "configure", json!({"settings": settings})).await?;
     // Spawns the shell and waits for its prompt.
     run(&mut state, "screen", json!({})).await?;
@@ -408,17 +434,19 @@ async fn close(state: State) -> Reply {
 }
 
 /// Runs a tape in a child vhs-rs, leaving the live terminal alone.
-async fn run_tape(args: &Value) -> Reply {
+async fn run_tape(args: &Value, redactor: &Redactor) -> Reply {
     let Some(tape) = args["tape"].as_str().map(String::from) else {
         return Reply::error("tape must be a string");
     };
     let timeout = args["timeout_ms"].as_u64().unwrap_or(60_000);
+    let secrets = redactor.to_env();
     let run = move || -> std::io::Result<std::process::Output> {
         use std::process::{Command, Stdio};
         let mut child = Command::new(std::env::current_exe()?)
             .args(["run", "--json", "--quiet", "--timeout"])
             .arg(format!("{timeout}ms"))
             .arg("-")
+            .env(REDACT_VAR, secrets)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

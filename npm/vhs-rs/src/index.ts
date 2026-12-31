@@ -24,7 +24,7 @@ function runArgs(options: RunFileOptions): string[] {
 }
 async function runResult(
   args: string[],
-  options: ProcessOptions,
+  options: RunFileOptions,
   input?: string,
 ): Promise<RunReport> {
   const result = await execute(args, options, input);

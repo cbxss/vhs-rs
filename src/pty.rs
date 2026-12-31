@@ -352,7 +352,9 @@ impl ExecImage {
 
         // Merged environment: inherited, with `env` overrides applied on top
         // (later overrides win).
-        let mut merged: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let mut merged: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(k, _)| k != crate::redact::REDACT_VAR)
+            .collect();
         for (k, v) in env {
             let key = OsStr::new(k);
             match merged.iter_mut().find(|(mk, _)| mk == key) {

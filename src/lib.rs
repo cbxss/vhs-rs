@@ -76,6 +76,7 @@ pub mod cli;
 pub mod cmd_render;
 pub mod evaluator;
 pub mod record;
+pub mod redact;
 pub mod repl;
 pub mod replay;
 pub mod report;

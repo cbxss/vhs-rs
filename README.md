@@ -73,7 +73,8 @@ pauses shortened. Your commands run once, as you type them. Add `--columns` and
 `--rows` for another size, `--theme`, `--my-shell` to keep your own prompt and
 aliases, or `-- htop` to record one program.
 
-A GIF shows whatever was on screen, so watch for tokens and private paths.
+A GIF shows whatever was on screen, so watch for tokens and private paths, or
+[mask them](#mask-secrets).
 
 ### Script it
 
@@ -162,6 +163,20 @@ Assert /(?m)^command-status:0$/
 ```
 
 This fails as intended because the command prints `command-status:1`.
+
+## Mask secrets
+
+Name the strings that must not be shared, and they become `*******` in every
+GIF, screenshot, recording, text file and report:
+
+```sh
+vhs-rs run --redact-env API_TOKEN --redact "$HOME" --record session.jsonl demo.tape
+```
+
+Masking happens before anything is written, also while a secret is being typed
+or when it wraps over two lines. `render` can mask a recording you already have.
+Only the strings you name are masked, so still look before you share.
+[Details and limits](https://github.com/cbxss/vhs-rs/blob/main/docs/REFERENCE.md#redaction).
 
 ## Run it in CI
 

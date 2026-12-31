@@ -42,6 +42,10 @@ try {
 await render("session.jsonl", { outputs: ["replay.gif", "final.txt"] });
 ```
 
+`redact: [process.env.API_TOKEN]` in the options of `run`, `runFile`,
+`createSession` or `render` masks those strings in every file, report and
+response. See [Redaction](https://github.com/cbxss/vhs-rs/blob/main/docs/REFERENCE.md#redaction).
+
 `runFile(path, options)` reads a tape file; `check({ tape })` returns diagnostics.
 `run`/`runFile` return a report even for parse errors, assertion failures, wait
 timeouts and ordinary runtime errors. Transport/startup errors and cancellation

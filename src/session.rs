@@ -18,8 +18,9 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::pty::{ExitStatus, Pty};
+use crate::redact::{Painter, Redactor};
 use crate::respond::{self, Scanner};
-use crate::snapshot::{SessionEvent, SessionEventKind};
+use crate::snapshot::{GridSnapshot, SessionEvent, SessionEventKind};
 use crate::term::Term;
 use crate::theme::Theme;
 
@@ -82,6 +83,9 @@ pub struct Session {
     queries: Scanner,
     input_modes: BTreeSet<u16>,
     theme: Theme,
+    redactor: Redactor,
+    /// Present when there is something to redact.
+    painter: Option<Painter>,
     exited: bool,
     input_pending: bool,
 }
@@ -110,6 +114,8 @@ impl Session {
             queries: Scanner::default(),
             input_modes: BTreeSet::new(),
             theme: crate::theme::default_theme(),
+            redactor: Redactor::default(),
+            painter: None,
             exited: false,
             input_pending: false,
         })
@@ -118,6 +124,15 @@ impl Session {
     /// Sets the colors reported to programs that ask for them.
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
+    }
+
+    /// Masks strings in [`screen`](Self::screen) and in the event log, which
+    /// then holds repaints of the masked screen instead of the raw output.
+    /// Call it before reading any output.
+    pub fn set_redactor(&mut self, redactor: Redactor) {
+        let (cols, rows) = self.term.size();
+        self.painter = (!redactor.is_empty()).then(|| Painter::new(redactor.clone(), cols, rows));
+        self.redactor = redactor;
     }
 
     /// Consumes everything currently readable from the PTY without blocking.
@@ -253,7 +268,14 @@ impl Session {
         Ok(status)
     }
 
-    /// The screen model.
+    /// The visible screen, redacted: what may be stored, reported or drawn.
+    pub fn screen(&self) -> GridSnapshot {
+        self.redactor.screen(&self.term)
+    }
+
+    /// The screen model, never redacted: for matching patterns and encoding
+    /// keys. Anything that leaves the process comes from
+    /// [`screen`](Self::screen).
     pub fn term(&self) -> &Term {
         &self.term
     }
@@ -310,7 +332,13 @@ impl Session {
         }
         self.term.feed(&text[fed..]);
         self.input_pending = false;
-        self.push_event(SessionEventKind::Output(text));
+        let shown = match &mut self.painter {
+            Some(painter) => painter.paint(&self.term),
+            None => Some(text),
+        };
+        if let Some(shown) = shown {
+            self.push_event(SessionEventKind::Output(shown));
+        }
     }
 
     fn push_event(&mut self, kind: SessionEventKind) {

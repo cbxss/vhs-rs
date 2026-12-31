@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { resolveBinary } from "./binary.js";
 import { VhsError } from "./errors.js";
-import type { ProcessOptions } from "./types.js";
+import type { ProcessOptions, RedactOptions } from "./types.js";
 
 export function milliseconds(value: number, name = "timeoutMs"): string {
   if (!Number.isSafeInteger(value) || value < 0 || value > 0xffff_ffff)
@@ -10,6 +10,29 @@ export function milliseconds(value: number, name = "timeoutMs"): string {
       "invalid_argument",
     );
   return `${value}ms`;
+}
+
+/** Adds the strings to those the environment already asks to mask. */
+function redactEnv(
+  env: NodeJS.ProcessEnv,
+  redact: string[] | undefined,
+): NodeJS.ProcessEnv {
+  if (redact === undefined) return env;
+  let all: unknown;
+  try {
+    all = [...JSON.parse(env.VHS_RS_REDACT ?? "[]"), ...redact];
+  } catch {
+    all = undefined;
+  }
+  if (
+    !Array.isArray(all) ||
+    !all.every((text) => typeof text === "string" && text.trim())
+  )
+    throw new VhsError(
+      "redact must be an array of nonblank strings",
+      "invalid_argument",
+    );
+  return { ...env, VHS_RS_REDACT: JSON.stringify(all) };
 }
 
 export class ManagedProcess {
@@ -25,7 +48,7 @@ export class ManagedProcess {
   private closed = false;
   readonly grace: number;
 
-  constructor(args: string[], options: ProcessOptions) {
+  constructor(args: string[], options: ProcessOptions & RedactOptions) {
     if (options.signal?.aborted)
       throw new VhsError("Operation aborted", "aborted");
     if (options.timeoutMs !== undefined) milliseconds(options.timeoutMs);
@@ -39,7 +62,7 @@ export class ManagedProcess {
     }
     this.child = spawn(resolveBinary(), args, {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-      env: { ...process.env, ...options.env },
+      env: redactEnv({ ...process.env, ...options.env }, options.redact),
       stdio: "pipe",
     });
     this.child.stderr.setEncoding("utf8");
@@ -91,7 +114,7 @@ export class ManagedProcess {
 
 export async function execute(
   args: string[],
-  options: ProcessOptions,
+  options: ProcessOptions & RedactOptions,
   input?: string,
 ): Promise<{ stdout: string; code: number; stderr: string }> {
   const proc = new ManagedProcess(args, options);

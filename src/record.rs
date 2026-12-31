@@ -24,6 +24,7 @@ use crate::cli::parse_timeout;
 use crate::cmd_render;
 use crate::error::ExitKind;
 use crate::evaluator::{shell_argv, terminal_env};
+use crate::redact::{RedactArgs, Redactor};
 use crate::render::{BarStyle, MarginFill, RenderOptions};
 use crate::repl::wait_deadline;
 use crate::session::Session;
@@ -70,6 +71,9 @@ pub struct RecordRequest {
     #[arg(long, value_name = "PATH")]
     pub save: Option<String>,
 
+    #[command(flatten)]
+    pub redact: RedactArgs,
+
     /// Record this program instead of a shell: `vhs-rs record -- htop`
     #[arg(last = true)]
     pub command: Vec<String>,
@@ -77,6 +81,13 @@ pub struct RecordRequest {
 
 /// Runs a recording; returns the process exit code.
 pub fn record(req: &RecordRequest) -> i32 {
+    let redactor = match req.redact.load() {
+        Ok(redactor) => redactor,
+        Err(msg) => {
+            eprintln!("vhs-rs: {msg}");
+            return ExitKind::Parse as i32;
+        }
+    };
     let (theme, size) = match prepare(req) {
         Ok(ready) => ready,
         Err((kind, msg)) => {
@@ -87,9 +98,9 @@ pub fn record(req: &RecordRequest) -> i32 {
     let events = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .and_then(|rt| rt.block_on(capture(req, &theme, size)));
+        .and_then(|rt| rt.block_on(capture(req, &theme, size, &redactor)));
     match events {
-        Ok(events) => finish(req, theme, size, &events),
+        Ok(events) => finish(req, theme, size, &events, &redactor),
         Err(e) => {
             eprintln!("vhs-rs: recording failed: {e}");
             ExitKind::Runtime as i32
@@ -128,6 +139,7 @@ async fn capture(
     req: &RecordRequest,
     theme: &Theme,
     (cols, rows): (usize, usize),
+    redactor: &Redactor,
 ) -> io::Result<Vec<SessionEvent>> {
     let login = std::env::var("SHELL").unwrap_or_else(|_| "bash".into());
     let (argv, env) = if !req.command.is_empty() {
@@ -147,6 +159,7 @@ async fn capture(
 
     let mut session = Session::spawn(&argv, &env, cols, rows)?;
     session.set_theme(theme.clone());
+    session.set_redactor(redactor.clone());
     let mut resized = signal(SignalKind::window_change())?;
     let mut terminated = signal(SignalKind::terminate())?;
     let mut hung_up = signal(SignalKind::hangup())?;
@@ -220,10 +233,11 @@ fn finish(
     theme: Theme,
     (cols, rows): (usize, usize),
     events: &[SessionEvent],
+    redactor: &Redactor,
 ) -> i32 {
     let render = style(&theme);
     let mut header = TimelineHeader::plain(cols, rows, theme, render);
-    header.shell = std::env::var("SHELL").unwrap_or_default();
+    header.shell = redactor.text(&std::env::var("SHELL").unwrap_or_default());
     let mut code = ExitKind::Success as i32;
     if let Some(path) = &req.save {
         match save(path, &header, events) {
@@ -440,7 +454,8 @@ fn write_out(s: &str) -> io::Result<()> {
     stdout.flush()
 }
 
-fn draw_row(out: &mut String, row: usize, cells: &[Cell], max_cols: usize) {
+/// Draws `cells` on `row`, whatever was there before.
+pub(crate) fn draw_row(out: &mut String, row: usize, cells: &[Cell], max_cols: usize) {
     let _ = write!(out, "\x1b[{};1H\x1b[0m", row + 1);
     let plain = Cell::default();
     let style = |c: &Cell| (c.fg, c.bg, c.attrs);

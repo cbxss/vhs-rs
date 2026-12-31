@@ -162,6 +162,42 @@ grid, font, and render options, so changing `--theme` or `--font-size` changes
 pixels without changing terminal content. `--idle-limit` caps long quiet gaps,
 and hidden spans are cut the same way VHS cuts `Hide`/`Show` sections.
 
+### Redaction
+
+`run`, `record`, `render`, `repl` and `mcp` can mask known strings:
+
+| | |
+| --- | --- |
+| `--redact-env NAME` | mask the value of `$NAME`; repeatable |
+| `--redact TEXT` | mask `TEXT`; repeatable. Other users of the machine can read arguments, so use it for names and paths, not secrets |
+| `VHS_RS_REDACT` | a JSON array of strings, such as `["abc","def"]`, for programs that start vhs-rs. The recorded program doesn't inherit it |
+
+An unset or empty variable, or a blank string, is an error (exit code 2) and
+nothing runs. Each character becomes `*`, so the layout stays the same and the
+length is visible.
+
+**What is masked.** Pictures, video, `.txt`, `.cast` and `.jsonl` files, failure
+forensics, the JSON report, REPL, SDK and MCP responses, and error messages,
+including commands, patterns and file paths quoted in them. A file whose name
+contains a string keeps its name on disk, but the report shows it masked.
+`Wait` and `Assert` still match the real screen. `record` shows you the real
+screen while you work.
+
+**How.** The screen is masked, not the program's output, so colors, cursor
+movement, chunks and line wrapping (the terminal's, or a program's inside a box)
+don't matter. From the second character on, a string is also masked while it is
+incomplete at the cursor, at the right edge or top of the screen, or next to an
+ellipsis. Each line of a multi-line string is masked too, if it has at least 4
+characters. With redaction on, `.jsonl` and `.cast` files hold redraws of the
+masked screen instead of the program's output, so window titles, text that was
+never visible and scrollback are not in them.
+
+**What is not.** Only the strings you give are masked, as written: not encoded
+forms (base64, URL escapes), nor pieces shown on their own, such as the last
+four characters, a string split over two `Type` commands in the report, or one
+that wraps next to other text in side-by-side panes. Files that your commands
+write themselves are not touched. Check what you share.
+
 `vhs-rs check --json` prints `{"ok", "commands", "errors": [{"line", "col", "message"}]}`.
 
 Two runs of the same tape produce byte-identical `.txt` artifacts — diff them
